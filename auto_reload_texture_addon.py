@@ -10,6 +10,7 @@ bl_info = {
 
 import bpy
 import os
+from bpy.app.handlers import persistent
 
 CHECK_INTERVAL = 0.5  # giây
 
@@ -56,7 +57,9 @@ def check_and_reload():
 def start_timer():
     if not bpy.app.timers.is_registered(check_and_reload):
         _last_mtimes.clear()
-        bpy.app.timers.register(check_and_reload, first_interval=CHECK_INTERVAL)
+        # persistent=True: nếu không có, Blender tự hủy timer mỗi khi mở file .blend khác
+        # -> sau khi mở file, add-on "chết" im lặng và phải Ctrl+R bằng tay.
+        bpy.app.timers.register(check_and_reload, first_interval=CHECK_INTERVAL, persistent=True)
 
 
 def stop_timer():
@@ -103,9 +106,14 @@ class IMAGE_PT_auto_reload_panel(bpy.types.Panel):
         self.layout.prop(prefs, "enabled", text="Auto Reload đang bật" if prefs.enabled else "Auto Reload đang tắt")
 
 
+# @persistent: nếu không có, Blender gỡ handler này khỏi load_post TRƯỚC khi load file,
+# nên nó không bao giờ chạy được để khởi động lại timer.
+@persistent
 def load_post_handler(dummy):
     prefs = get_addon_prefs()
     if prefs.enabled:
+        # Xóa cache mtime của file cũ (tên ảnh có thể trùng giữa các file .blend).
+        stop_timer()
         start_timer()
 
 

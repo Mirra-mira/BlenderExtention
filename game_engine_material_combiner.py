@@ -1,0 +1,1019 @@
+bl_info = {
+    "name": "Game Engine Material Combiner",
+    "author": "Assistant",
+    "version": (1, 2, 1),
+    "blender": (4, 0, 0),
+    "location": "View3D > Sidebar (N) > GE Combiner",
+    "description": (
+        "Gộp các material Image/Ucupaint baked -> Principled BSDF -> Output "
+        "của object đang chọn thành 1 atlas Power of 2 (Base Color, Alpha, "
+        "Metallic, Roughness, Normal) cho Unity/game engine"
+    ),
+    "category": "Material",
+}
+
+# =============================================================================
+# TỔNG QUAN
+# -----------------------------------------------------------------------------
+# 1. Phân tích material của các object đang chọn:
+#      Material Output (Surface) <- Principled BSDF
+#      - Base Color: BẮT BUỘC là ảnh (Image Texture hoặc Ucupaint đã bake),
+#                    nếu không -> material bị bỏ qua (giữ nguyên trên object).
+#      - Alpha / Metallic / Roughness: ảnh hoặc giá trị hằng trên socket.
+#      - Normal: Normal Map node <- Image Texture, hoặc Ucupaint baked; không có -> phẳng.
+# 2. Mỗi nhóm material có cùng nguồn ảnh = 1 ô trong atlas, kích thước = ảnh Base Color.
+#    Padding nằm BÊN TRONG ô (ảnh thu nhỏ lại một chút + kéo dài mép) để tổng thể
+#    vẫn xếp khít kiểu Power of 2.
+# 3. Xếp ô vào atlas Power of 2 nhỏ nhất vừa đủ, ghép pixel bằng numpy (không cần Pillow).
+# 4. Lưu PNG theo tên người dùng chọn (trùng thì ghi đè), tạo material cùng tên,
+#    chuyển UV vào vùng ô tương ứng, gộp các slot dùng material atlas thành 1 slot.
+# =============================================================================
+
+import os
+
+import bpy
+import numpy as np
+from bpy.props import (
+    BoolProperty, CollectionProperty, EnumProperty, IntProperty, PointerProperty, StringProperty,
+)
+
+# Hệ số độ sáng Rec.709 — dùng khi cắm ảnh màu vào socket giá trị (vd Color -> Roughness).
+# Đánh dấu 2 mặt (custom property) — bền vững qua Combine:
+#   - Material "<tên>_TwoSided" hoặc material có property "two_sided" = material 2 mặt.
+#   - Khi Combine, object dùng material 2 mặt được gắn obj["two_sided"] = True
+#     (vì sau Combine mọi slot đều thành material atlas, mất dấu 2 mặt).
+#   - Material atlas do Combine tạo có property "gemc_atlas" để nút Tách nhận ra.
+TWO_SIDED_PROP = "two_sided"
+TWO_SIDED_SUFFIX = "_TwoSided"
+ATLAS_PROP = "gemc_atlas"
+
+LUMINANCE = np.array((0.2126, 0.7152, 0.0722), dtype=np.float32)
+FLAT_NORMAL = (0.5, 0.5, 1.0)  # normal map "phẳng" (không làm lệch bề mặt)
+
+# (key, tên socket trên Principled BSDF, loại dữ liệu)
+#   color  = 3 kênh RGB, value = 1 kênh, normal = 3 kênh normal map
+MAPS = (
+    ("base", "Base Color", "color"),
+    ("alpha", "Alpha", "value"),
+    ("metallic", "Metallic", "value"),
+    ("roughness", "Roughness", "value"),
+    ("normal", "Normal", "normal"),
+)
+MAP_CHANNELS = {"color": 3, "value": 1, "normal": 3}
+
+# Nguồn dữ liệu của 1 map được biểu diễn bằng tuple (hash được, để gom nhóm):
+#   ("const", (giá trị, ...))                      -> màu/giá trị hằng
+#   ("image", tên_image, ((kênh_ảnh, invert), ...)) -> lấy các kênh của 1 ảnh
+
+
+# ---------- Đọc node tree ----------
+
+def _incoming_link(socket):
+    # Link đang cắm vào socket, bỏ qua Reroute; link bị mute/hỏng coi như không có.
+    while socket.is_linked:
+        link = socket.links[0]
+        if not link.is_valid or link.is_muted:
+            return None
+        if link.from_node.type == 'REROUTE':
+            socket = link.from_node.inputs[0]
+            continue
+        return link
+    return None
+
+
+def _is_ucupaint_node(node):
+    # Ucupaint gắn 'yp' cho mọi ShaderNodeTree; is_ypaint_node mới phân biệt được.
+    tree = getattr(node, "node_tree", None)
+    yp = getattr(tree, "yp", None) if tree else None
+    return bool(yp and yp.is_ypaint_node)
+
+
+def _ucupaint_source(link):
+    # Ảnh baked của channel Ucupaint đang cắm qua link.
+    # Bake target có thể đóng gói nhiều channel vào R/G/B/A của 1 ảnh:
+    #   bt.r/g/b/a.channel_name    = channel nào nằm ở kênh ảnh đó
+    #   bt.r/g/b/a.subchannel_index = kênh con của channel (0..2 với channel RGB)
+    #   bt.r/g/b/a.invert_value     = có đảo giá trị không
+    # (cùng logic với get_bake_target_subchannel_ids_* trong common.py của Ucupaint)
+    tree = link.from_node.node_tree
+    yp = tree.yp
+    ch = yp.channels.get(link.from_socket.name)
+    if ch is None:
+        return None, "không tìm thấy channel Ucupaint '{}'".format(link.from_socket.name)
+
+    bt = yp.bake_targets.get(ch.bake_target_name)
+    node = tree.nodes.get(bt.baked_node) if bt else None
+    if node is None or node.type != 'TEX_IMAGE' or node.image is None:
+        return None, "channel Ucupaint '{}' chưa bake".format(ch.name)
+
+    subs = (bt.r, bt.g, bt.b, bt.a)
+    if ch.type == 'VALUE':
+        for i, sub in enumerate(subs):
+            if sub.channel_name == ch.name:
+                return ("image", node.image.name, ((i, sub.invert_value),)), None
+        return None, "không đọc được bake target của '{}'".format(ch.name)
+
+    # Channel RGB / NORMAL: tìm kênh ảnh chứa từng kênh con 0, 1, 2.
+    comps = []
+    for j in range(3):
+        found = next(
+            ((i, sub.invert_value) for i, sub in enumerate(subs)
+             if sub.channel_name == ch.name and sub.subchannel_index == str(j)),
+            None,
+        )
+        if found is None:
+            return None, "không đọc được bake target của '{}'".format(ch.name)
+        comps.append(found)
+    return ("image", node.image.name, tuple(comps)), None
+
+
+def _const_source(socket, kind):
+    if kind == "normal":
+        return ("const", FLAT_NORMAL)
+    value = socket.default_value
+    if kind == "color":
+        return ("const", tuple(value)[:3])
+    return ("const", (float(value),))
+
+
+def _resolve_socket(socket, kind):
+    # Trả về (nguồn, lỗi). nguồn=None nghĩa là cấu trúc node không hỗ trợ.
+    link = _incoming_link(socket)
+    if link is None:
+        return _const_source(socket, kind), None
+
+    node = link.from_node
+    if kind == "normal" and node.type == 'NORMAL_MAP':
+        # Normal Map node: lấy ảnh cắm vào ô Color của nó.
+        link = _incoming_link(node.inputs["Color"])
+        if link is None:
+            return _const_source(socket, kind), None
+        node = link.from_node
+
+    if node.type == 'TEX_IMAGE' and node.image is not None:
+        if link.from_socket.name == "Alpha":
+            return ("image", node.image.name, ((3, False),)), None
+        return ("image", node.image.name, ((0, False), (1, False), (2, False))), None
+
+    if _is_ucupaint_node(node):
+        return _ucupaint_source(link)
+
+    return None, "'{}' nối từ node '{}' (không hỗ trợ)".format(socket.name, node.name)
+
+
+def analyze_material(mat):
+    """Trả về (sources, lý_do_bỏ_qua, cảnh_báo).
+
+    sources: dict key map -> nguồn, hoặc None nếu material không hợp lệ.
+    """
+    tree = mat.node_tree if mat else None
+    if tree is None:
+        return None, "không dùng node", []
+
+    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
+    if not outputs:
+        return None, "không có Material Output", []
+    # Ưu tiên output đang active (cái Blender thực sự dùng).
+    output = next((n for n in outputs if n.is_active_output), outputs[0])
+
+    link = _incoming_link(output.inputs["Surface"])
+    if link is None or link.from_node.type != 'BSDF_PRINCIPLED':
+        return None, "Surface không nối từ Principled BSDF", []
+    bsdf = link.from_node
+
+    sources = {}
+    warnings = []
+    for key, socket_name, kind in MAPS:
+        socket = bsdf.inputs[socket_name]
+        src, err = _resolve_socket(socket, kind)
+        if key == "base":
+            if src is None or src[0] != "image":
+                return None, err or "Base Color không phải ảnh", []
+        elif src is None:
+            # Map phụ không đọc được -> dùng giá trị hằng trên socket, kèm cảnh báo.
+            warnings.append("{}: {}".format(mat.name, err))
+            src = _const_source(socket, kind)
+        sources[key] = src
+    return sources, None, warnings
+
+
+def is_two_sided_material(mat):
+    return bool(mat) and (mat.get(TWO_SIDED_PROP) or mat.name.endswith(TWO_SIDED_SUFFIX))
+
+
+def selected_mesh_objects(context):
+    return [o for o in context.selected_objects if o.type == 'MESH']
+
+
+def collect_materials(objects):
+    # Material duy nhất trên các object (theo thứ tự xuất hiện), bỏ slot rỗng.
+    seen = {}
+    for obj in objects:
+        for slot in obj.material_slots:
+            if slot.material and slot.material.name not in seen:
+                seen[slot.material.name] = slot.material
+    return list(seen.values())
+
+
+# ---------- Xử lý ảnh (numpy) ----------
+
+def _read_pixels(img, cache):
+    # Pixel của image dạng mảng (cao, rộng, 4), hàng 0 = đáy ảnh (giống UV v=0).
+    # Đọc từ bộ nhớ của Blender -> ảnh Ucupaint vừa vẽ chưa lưu vẫn lấy đúng nội dung.
+    arr = cache.get(img.name)
+    if arr is None:
+        w, h = img.size
+        arr = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(arr)
+        arr = arr.reshape(h, w, 4)
+        cache[img.name] = arr
+    return arr
+
+
+def _resize(arr, w, h):
+    sh, sw = arr.shape[:2]
+    if (sw, sh) == (w, h):
+        return arr
+    if sw % w == 0 and sh % h == 0:
+        # Thu nhỏ theo tỉ lệ nguyên (vd 2048 -> 512): lấy trung bình từng khối, không răng cưa.
+        fx, fy = sw // w, sh // h
+        return arr.reshape(h, fy, w, fx, -1).mean(axis=(1, 3))
+    # Trường hợp còn lại: nội suy bilinear.
+    xs = np.clip((np.arange(w) + 0.5) * sw / w - 0.5, 0, sw - 1)
+    ys = np.clip((np.arange(h) + 0.5) * sh / h - 0.5, 0, sh - 1)
+    x0 = np.floor(xs).astype(np.int64)
+    y0 = np.floor(ys).astype(np.int64)
+    x1 = np.minimum(x0 + 1, sw - 1)
+    y1 = np.minimum(y0 + 1, sh - 1)
+    fx = (xs - x0)[None, :, None]
+    fy = (ys - y0)[:, None, None]
+    top = arr[y0][:, x0] * (1 - fx) + arr[y0][:, x1] * fx
+    bottom = arr[y1][:, x0] * (1 - fx) + arr[y1][:, x1] * fx
+    return top * (1 - fy) + bottom * fy
+
+
+def _linear_to_srgb(c):
+    c = np.clip(c, 0.0, None)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1 / 2.4) - 0.055)
+
+
+def _sample(src, w, h, channels, cache, is_base_color=False):
+    # Tạo mảng (h, w, channels) từ 1 nguồn.
+    out = np.empty((h, w, channels), dtype=np.float32)
+    if src[0] == "const":
+        out[...] = np.array(src[1], dtype=np.float32)
+        return out
+
+    _, image_name, comps = src
+    img = bpy.data.images[image_name]
+    pix = _read_pixels(img, cache)
+    data = np.stack([1.0 - pix[..., i] if inv else pix[..., i] for i, inv in comps], axis=-1)
+
+    if is_base_color and img.is_float:
+        # Ảnh float lưu giá trị linear; atlas PNG 8-bit dùng sRGB -> phải đổi.
+        data = _linear_to_srgb(data)
+
+    if data.shape[-1] == 3 and channels == 1:
+        data = (data * LUMINANCE).sum(axis=-1, keepdims=True)
+    elif data.shape[-1] == 1 and channels == 3:
+        data = np.repeat(data, 3, axis=-1)
+
+    out[...] = _resize(data, w, h)
+    return out
+
+
+# ---------- Xếp ô vào atlas ----------
+
+def _shelf_pack(rects, width, height):
+    # Xếp theo "kệ": ô cao trước, lấp từ trái sang phải, hết chỗ thì lên kệ mới.
+    order = sorted(range(len(rects)), key=lambda i: (rects[i][1], rects[i][0]), reverse=True)
+    positions = [None] * len(rects)
+    x = y = shelf_height = 0
+    for i in order:
+        w, h = rects[i]
+        if x + w > width:
+            y += shelf_height
+            x = shelf_height = 0
+        if w > width or y + h > height:
+            return None
+        positions[i] = (x, y)
+        x += w
+        shelf_height = max(shelf_height, h)
+    return positions
+
+
+def pack_power_of_two(rects, max_size):
+    # Thử các kích thước Power of 2 từ nhỏ đến lớn (ưu tiên gần vuông), lấy cái đầu tiên vừa.
+    total = sum(w * h for w, h in rects)
+    sizes = [1 << e for e in range(15) if (1 << e) <= max_size]
+    candidates = sorted(
+        ((w, h) for w in sizes for h in sizes if w * h >= total),
+        key=lambda s: (s[0] * s[1], abs(s[0] - s[1]), -s[0]),
+    )
+    for width, height in candidates:
+        positions = _shelf_pack(rects, width, height)
+        if positions:
+            return positions, (width, height)
+    return None, None
+
+
+# ---------- Ghi ảnh & tạo material ----------
+
+def _write_png(name, path, rgba, non_color):
+    # Ghi atlas ra PNG (ghi đè nếu trùng). Nếu Blender đã nạp ảnh từ đúng đường dẫn này
+    # (lần combine trước) thì dùng lại datablock đó, tránh sinh bản trùng "xxx.001".
+    height, width = rgba.shape[:2]
+    norm = os.path.normcase(os.path.abspath(path))
+    img = next(
+        (i for i in bpy.data.images
+         if i.filepath and os.path.normcase(os.path.abspath(bpy.path.abspath(i.filepath))) == norm),
+        None,
+    )
+    if img is None:
+        img = bpy.data.images.new(name, width, height, alpha=True)
+    else:
+        if img.packed_file:
+            img.unpack(method='REMOVE')  # bỏ bản pack cũ, từ giờ dùng file trên đĩa
+        if tuple(img.size) != (width, height):
+            img.scale(width, height)
+
+    img.colorspace_settings.name = 'Non-Color' if non_color else 'sRGB'
+    img.pixels.foreach_set(np.ascontiguousarray(rgba, dtype=np.float32).ravel())
+    img.filepath_raw = path
+    img.file_format = 'PNG'
+    img.save()
+    if img.source != 'FILE':
+        # Ảnh mới tạo là loại "Generated": nếu không đổi sang FILE, mở lại .blend
+        # Blender sẽ tạo lại ảnh trống thay vì đọc file vừa lưu.
+        img.source = 'FILE'
+    return img
+
+
+def _build_material(name, images, consts):
+    # Tạo (hoặc dựng lại nếu đã có, để object dùng material cũ tự cập nhật):
+    #   Image -> Principled BSDF -> Material Output
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    mat[ATLAS_PROP] = True  # để nút "Split Two-Sided" biết đây là material atlas
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.location = (400, 0)
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (100, 0)
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+
+    def add_image(img, label, y):
+        node = nodes.new("ShaderNodeTexImage")
+        node.image = img
+        node.label = label
+        node.location = (-400, y)
+        return node
+
+    albedo = add_image(images["base"], "Base Color Atlas", 300)
+    links.new(albedo.outputs["Color"], bsdf.inputs["Base Color"])
+    if "alpha" in consts:
+        bsdf.inputs["Alpha"].default_value = consts["alpha"]
+    else:
+        links.new(albedo.outputs["Alpha"], bsdf.inputs["Alpha"])
+
+    for key, socket_name, y in (("metallic", "Metallic", 0), ("roughness", "Roughness", -300)):
+        if key in images:
+            node = add_image(images[key], socket_name + " Atlas", y)
+            links.new(node.outputs["Color"], bsdf.inputs[socket_name])
+        else:
+            bsdf.inputs[socket_name].default_value = consts[key]
+
+    if "normal" in images:
+        tex = add_image(images["normal"], "Normal Atlas", -600)
+        tex.location = (-650, -600)
+        normal_map = nodes.new("ShaderNodeNormalMap")
+        normal_map.location = (-250, -600)
+        links.new(tex.outputs["Color"], normal_map.inputs["Color"])
+        links.new(normal_map.outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
+
+
+# ---------- Chuyển UV & gộp slot ----------
+
+def _remap_mesh(obj, transforms, atlas_mat):
+    # transforms: tên material -> (ox, oy, sx, sy); UV mới = (ox + u*sx, oy + v*sy).
+    # Trả về số UV nằm ngoài 0..1 (sẽ lấn sang ô bên cạnh trong atlas).
+    mesh = obj.data
+    slot_tf = {
+        i: transforms[slot.material.name]
+        for i, slot in enumerate(obj.material_slots)
+        if slot.material and slot.material.name in transforms
+    }
+    if not slot_tf:
+        return 0
+
+    n_poly = len(mesh.polygons)
+    mat_index = np.empty(n_poly, dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", mat_index)
+    loop_total = np.empty(n_poly, dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", loop_total)
+    # Loop của các polygon nằm liên tiếp theo thứ tự polygon -> lặp lại material_index theo số loop.
+    loop_mat = np.repeat(mat_index, loop_total)
+
+    out_of_range = 0
+    uv_layer = mesh.uv_layers.active
+    uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    uv_layer.data.foreach_get("uv", uvs)
+    uvs = uvs.reshape(-1, 2)
+    for i, (ox, oy, sx, sy) in slot_tf.items():
+        sel = loop_mat == i
+        part = uvs[sel]
+        out_of_range += int(np.count_nonzero(np.any((part < -0.001) | (part > 1.001), axis=1)))
+        uvs[sel, 0] = ox + part[:, 0] * sx
+        uvs[sel, 1] = oy + part[:, 1] * sy
+    uv_layer.data.foreach_set("uv", uvs.ravel())
+
+    # Gộp các slot dùng material atlas về 1 slot (Unity: 1 slot = 1 submesh = 1 draw call).
+    indices = sorted(slot_tf)
+    keep = indices[0]
+    mat_index[np.isin(mat_index, indices)] = keep
+    mesh.polygons.foreach_set("material_index", mat_index)
+    obj.material_slots[keep].material = atlas_mat
+    for i in reversed(indices[1:]):
+        # pop() tự giảm material_index của các mặt dùng slot phía sau.
+        mesh.materials.pop(index=i)
+    mesh.update()
+    return out_of_range
+
+
+# ---------- Operator ----------
+
+class GEMC_OT_combine(bpy.types.Operator):
+    bl_idname = "gemc.combine"
+    bl_label = "Combine Materials"
+    bl_description = (
+        "Gộp material Image/Ucupaint baked -> Principled -> Output của object đang chọn "
+        "thành atlas Power of 2"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    # Hộp thoại Save As: có ô tên file; Blender tự nhớ thư mục + tên của lần trước.
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN'})
+    filename: StringProperty(
+        name="File Name",
+        description="Tên file atlas (trùng tên sẽ bị ghi đè)",
+        default="Atlas.png",
+    )
+    # Ô tên chuyển đỏ khi file đã tồn tại (cảnh báo sẽ ghi đè).
+    check_existing: BoolProperty(default=True, options={'HIDDEN'})
+    filter_glob: StringProperty(default="*.png", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        objects = selected_mesh_objects(context)
+        if not objects:
+            self.report({'ERROR'}, "Chưa chọn object mesh nào")
+            return {'CANCELLED'}
+        if not any(analyze_material(m)[0] for m in collect_materials(objects)):
+            self.report({'ERROR'}, "Không có material hợp lệ (Image/Ucupaint baked -> Principled -> Output)")
+            return {'CANCELLED'}
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        scene = context.scene
+        padding = scene.gemc_padding
+        max_size = int(scene.gemc_max_size)
+
+        base_name = os.path.splitext(bpy.path.basename(self.filename))[0].strip()
+        directory = bpy.path.abspath(self.directory)
+        if not base_name or not os.path.isdir(directory):
+            self.report({'ERROR'}, "Tên file hoặc thư mục không hợp lệ")
+            return {'CANCELLED'}
+
+        # Sửa UV / material index phải ở Object Mode, nếu không Edit Mode sẽ ghi đè lại.
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        warnings = []
+        objects = []
+        for obj in selected_mesh_objects(context):
+            if obj.data.uv_layers.active:
+                objects.append(obj)
+            else:
+                warnings.append("{}: không có UV map, bỏ qua object".format(obj.name))
+
+        # 1. Phân tích material, gom các material có cùng nguồn ảnh vào cùng 1 ô.
+        tiles = {}       # tuple nguồn -> danh sách tên material
+        skipped = []
+        for mat in collect_materials(objects):
+            sources, reason, warns = analyze_material(mat)
+            if sources is not None:
+                base_img = bpy.data.images[sources["base"][1]]
+                if base_img.size[0] == 0 or base_img.size[1] == 0:
+                    sources, reason = None, "ảnh Base Color không có dữ liệu (mất file?)"
+            if sources is None:
+                skipped.append("{} ({})".format(mat.name, reason))
+                continue
+            warnings.extend(warns)
+            key = tuple(sources[k] for k, _, _ in MAPS)
+            tiles.setdefault(key, []).append(mat.name)
+
+        if not tiles:
+            self.report({'ERROR'}, "Không có material hợp lệ để gộp")
+            return {'CANCELLED'}
+
+        tile_keys = list(tiles)
+        tile_sources = [dict(zip((k for k, _, _ in MAPS), key)) for key in tile_keys]
+
+        # 2. Map nào cần xuất atlas: có ít nhất 1 ảnh, hoặc các giá trị hằng khác nhau.
+        #    Không cần -> đặt thẳng giá trị hằng lên Principled của material mới.
+        need = {"base": True}
+        consts = {}
+        for key, _, kind in MAPS[1:]:
+            srcs = [s[key] for s in tile_sources]
+            has_image = any(s[0] == "image" for s in srcs)
+            distinct_consts = {s for s in srcs if s[0] == "const"}
+            need[key] = has_image or (kind != "normal" and len(distinct_consts) > 1)
+            if not need[key] and kind != "normal":
+                consts[key] = srcs[0][1][0]
+
+        # 3. Xếp ô: mỗi ô = kích thước ảnh Base Color.
+        rects = [tuple(bpy.data.images[s["base"][1]].size) for s in tile_sources]
+        positions, atlas_size = pack_power_of_two(rects, max_size)
+        if positions is None:
+            self.report({'ERROR'}, "Không xếp vừa trong atlas {0}x{0}, hãy tăng Max Atlas Size".format(max_size))
+            return {'CANCELLED'}
+        width, height = atlas_size
+
+        # 4. Ghép pixel.
+        atlas = {"base": np.zeros((height, width, 4), dtype=np.float32)}
+        atlas["base"][..., 3] = 1.0
+        for key, _, kind in MAPS[2:]:
+            if need[key]:
+                atlas[key] = np.zeros((height, width, MAP_CHANNELS[kind]), dtype=np.float32)
+                if kind == "normal":
+                    atlas[key][...] = FLAT_NORMAL
+
+        cache = {}
+        transforms = {}
+        tile_names = [tiles[k] for k in tile_keys]
+        for sources, names, (x, y), (w, h) in zip(tile_sources, tile_names, positions, rects):
+            # Padding bên trong ô; ô quá nhỏ thì giảm padding để còn chỗ cho ảnh.
+            pad = min(padding, (min(w, h) - 1) // 4)
+            iw, ih = w - 2 * pad, h - 2 * pad
+
+            def put(target, data):
+                # Kéo dài mép ảnh ra vùng padding để mipmap không lem màu ô bên cạnh.
+                target[y:y + h, x:x + w] = np.pad(data, ((pad, pad), (pad, pad), (0, 0)), mode='edge')
+
+            put(atlas["base"][..., :3], _sample(sources["base"], iw, ih, 3, cache, is_base_color=True))
+            if need["alpha"]:
+                put(atlas["base"][..., 3:], _sample(sources["alpha"], iw, ih, 1, cache))
+            for key, _, kind in MAPS[2:]:
+                if need[key]:
+                    put(atlas[key], _sample(sources[key], iw, ih, MAP_CHANNELS[kind], cache))
+
+            transform = ((x + pad) / width, (y + pad) / height, iw / width, ih / height)
+            for name in names:
+                transforms[name] = transform
+        cache.clear()
+
+        # 5. Lưu PNG: <tên>.png, <tên>_Metallic.png, <tên>_Roughness.png, <tên>_Normal.png
+        ones = np.ones((height, width, 1), dtype=np.float32)
+        images = {"base": _write_png(base_name, os.path.join(directory, base_name + ".png"), atlas["base"], False)}
+        for key, suffix in (("metallic", "_Metallic"), ("roughness", "_Roughness"), ("normal", "_Normal")):
+            if key not in atlas:
+                continue
+            data = atlas[key]
+            rgb = np.repeat(data, 3, axis=-1) if data.shape[-1] == 1 else data
+            path = os.path.join(directory, base_name + suffix + ".png")
+            images[key] = _write_png(base_name + suffix, path, np.concatenate([rgb, ones], axis=-1), True)
+        del atlas
+
+        # 6. Material trùng tên file atlas, rồi chuyển UV + gộp slot cho từng mesh (mỗi mesh 1 lần,
+        #    tránh mesh dùng chung bị chuyển UV 2 lần).
+        atlas_mat = _build_material(base_name, images, consts)
+
+        # Ghi nhớ object 2 mặt TRƯỚC khi chuyển slot sang atlas (sau đó sẽ mất dấu).
+        # Material "X_TwoSided" dùng chung ảnh với "X" nên đã nằm chung 1 ô atlas ở bước 1.
+        for obj in objects:
+            if any(slot.material and slot.material.name in transforms
+                   and is_two_sided_material(slot.material)
+                   for slot in obj.material_slots):
+                obj[TWO_SIDED_PROP] = True
+
+        out_of_range = 0
+        done_meshes = set()
+        for obj in objects:
+            if obj.data.name in done_meshes:
+                continue
+            done_meshes.add(obj.data.name)
+            out_of_range += _remap_mesh(obj, transforms, atlas_mat)
+
+        # 7. Báo cáo.
+        if out_of_range:
+            warnings.append("{} UV nằm ngoài 0..1 -> sẽ lấn sang ô khác trong atlas".format(out_of_range))
+        for line in skipped:
+            print("[GE Material Combiner] Bỏ qua:", line)
+        for line in warnings:
+            print("[GE Material Combiner] Cảnh báo:", line)
+
+        msg = "Gộp {} material -> {}.png ({}x{})".format(len(transforms), base_name, width, height)
+        if skipped:
+            msg += " | Bỏ qua {} material".format(len(skipped))
+        if warnings:
+            msg += " | {} cảnh báo (xem System Console)".format(len(warnings))
+        self.report({'WARNING'} if warnings else {'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class GEMC_OT_detect_all(bpy.types.Operator):
+    bl_idname = "gemc.detect_all"
+    bl_label = "Detect All"
+    bl_description = (
+        "Quét toàn bộ scene, chọn mọi mesh đang hiện có UV và có ít nhất 1 material hợp lệ "
+        "(Image/Ucupaint baked -> Principled -> Output)"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Cache kết quả theo tên material: nhiều object dùng chung material chỉ phân tích 1 lần.
+        valid_cache = {}
+
+        def has_valid_material(obj):
+            for slot in obj.material_slots:
+                mat = slot.material
+                if mat is None:
+                    continue
+                if mat.name not in valid_cache:
+                    valid_cache[mat.name] = analyze_material(mat)[0] is not None
+                if valid_cache[mat.name]:
+                    return True
+            return False
+
+        found = []
+        for obj in context.view_layer.objects:
+            # visible_get(): bỏ object bị ẩn (Blender không cho chọn object ẩn).
+            is_target = (
+                obj.type == 'MESH'
+                and obj.visible_get()
+                and obj.data.uv_layers.active is not None
+                and has_valid_material(obj)
+            )
+            obj.select_set(is_target)  # bỏ chọn các object còn lại
+            if is_target:
+                found.append(obj)
+
+        if not found:
+            self.report({'WARNING'}, "Không tìm thấy object nào có material hợp lệ")
+            return {'CANCELLED'}
+
+        context.view_layer.objects.active = found[0]
+        self.report({'INFO'}, "Đã chọn {} object có material hợp lệ".format(len(found)))
+        return {'FINISHED'}
+
+
+class GEMC_OT_mark_two_sided(bpy.types.Operator):
+    bl_idname = "gemc.mark_two_sided"
+    bl_label = "Mark Two-Sided"
+    bl_description = "Đánh dấu / bỏ đánh dấu 2 mặt cho các object đang chọn (dùng cho nút Split Two-Sided)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    value: BoolProperty(default=True, options={'HIDDEN'})
+
+    def execute(self, context):
+        objects = selected_mesh_objects(context)
+        for obj in objects:
+            if self.value:
+                obj[TWO_SIDED_PROP] = True
+            elif TWO_SIDED_PROP in obj:
+                del obj[TWO_SIDED_PROP]
+        self.report({'INFO'}, "{} {} object".format("Đánh dấu 2 mặt" if self.value else "Bỏ đánh dấu", len(objects)))
+        return {'FINISHED'}
+
+
+class GEMC_OT_split_two_sided(bpy.types.Operator):
+    bl_idname = "gemc.split_two_sided"
+    bl_label = "Split Two-Sided"
+    bl_description = (
+        "Sau khi Combine: object được đánh dấu 2 mặt sẽ dùng bản '<atlas>_TwoSided' "
+        "(chung texture với atlas, tắt Backface Culling). Object còn lại dùng atlas 1 mặt"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        objects = selected_mesh_objects(context)
+        two_sided_mats = {}  # tên atlas -> material _TwoSided (tạo lại 1 lần mỗi lần bấm)
+
+        def get_two_sided(atlas):
+            mat = two_sided_mats.get(atlas.name)
+            if mat is None:
+                # Copy material atlas -> dùng chung datablock ảnh, không nhân đôi texture.
+                # Tạo mới mỗi lần bấm để luôn khớp atlas hiện tại (kể cả khi Combine lại);
+                # bản cũ (nếu có) được thay thế ở mọi chỗ đang dùng rồi xóa.
+                mat = atlas.copy()
+                del mat[ATLAS_PROP]
+                mat[TWO_SIDED_PROP] = True
+                mat.use_backface_culling = False
+                name = atlas.name + TWO_SIDED_SUFFIX
+                old = bpy.data.materials.get(name)
+                if old is not None:
+                    old.user_remap(mat)
+                    bpy.data.materials.remove(old)
+                mat.name = name
+                two_sided_mats[atlas.name] = mat
+            return mat
+
+        changed = 0
+        already = 0  # slot đã đúng (đã tách từ lần bấm trước)
+        for obj in objects:
+            want_two_sided = bool(obj.get(TWO_SIDED_PROP))
+            for slot in obj.material_slots:
+                mat = slot.material
+                if mat is None:
+                    continue
+                if mat.get(ATLAS_PROP) and want_two_sided:
+                    slot.material = get_two_sided(mat)
+                    changed += 1
+                elif want_two_sided and mat.get(TWO_SIDED_PROP) and mat.name.endswith(TWO_SIDED_SUFFIX):
+                    already += 1
+                elif (not want_two_sided and mat.get(TWO_SIDED_PROP)
+                      and mat.name.endswith(TWO_SIDED_SUFFIX)):
+                    # Object đã bỏ đánh dấu nhưng vẫn dùng bản 2 mặt -> trả về atlas gốc.
+                    atlas = bpy.data.materials.get(mat.name[:-len(TWO_SIDED_SUFFIX)])
+                    if atlas is not None and atlas.get(ATLAS_PROP):
+                        slot.material = atlas
+                        changed += 1
+
+        if not changed:
+            if already:
+                self.report({'INFO'}, "Đã tách sẵn rồi ({} slot), không có gì cần đổi".format(already))
+            else:
+                self.report({'WARNING'}, "Không có object 2 mặt nào đang dùng material atlas (đã Combine chưa?)")
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Đổi {} slot | Material 2 mặt: {}".format(
+            changed, ", ".join(m.name for m in two_sided_mats.values()) or "không"))
+        return {'FINISHED'}
+
+
+# ---------- Gán mat cho các obj chưa có mat ----------
+
+def is_missing_material(obj):
+    """True nếu mesh không có slot nào, hoặc mọi slot đều trống."""
+    return obj.type == 'MESH' and all(slot.material is None for slot in obj.material_slots)
+
+
+def missing_objects(context):
+    """Các object trong danh sách đã kiểm tra mà hiện vẫn còn trong view layer và vẫn thiếu mat."""
+    objects = context.view_layer.objects
+    found = (objects.get(item.name) for item in context.scene.gemc_missing)
+    return [obj for obj in found if obj is not None and is_missing_material(obj)]
+
+
+def store_missing(scene, objects):
+    """Ghi lại danh sách object thiếu mat (lưu theo tên) vào scene."""
+    scene.gemc_missing.clear()
+    for obj in objects:
+        scene.gemc_missing.add().name = obj.name
+    scene.gemc_missing_index = 0
+
+
+class GEMC_MissingItem(bpy.types.PropertyGroup):
+    name: StringProperty()  # tên object thiếu mat
+
+
+class GEMC_OT_check_missing(bpy.types.Operator):
+    bl_idname = "gemc.check_missing"
+    bl_label = "Kiểm tra obj thiếu mat"
+    bl_description = (
+        "Tìm mesh chưa có material (không có slot hoặc mọi slot đều trống). "
+        "Đang chọn mesh thì chỉ kiểm tra các mesh đó, không chọn gì thì kiểm tra cả view layer"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        selected = selected_mesh_objects(context)
+        objects = selected or [o for o in context.view_layer.objects if o.type == 'MESH']
+        missing = [o for o in objects if is_missing_material(o)]
+        store_missing(context.scene, missing)
+        context.scene.gemc_missing_checked = True
+        self.report({'INFO'}, "{} / {} mesh {} chưa có mat".format(
+            len(missing), len(objects), "đang chọn" if selected else "trong view layer"))
+        return {'FINISHED'}
+
+
+class GEMC_OT_select_missing(bpy.types.Operator):
+    bl_idname = "gemc.select_missing"
+    bl_label = "Chọn tất cả"
+    bl_description = "Chọn object thiếu mat trong viewport (object đang ẩn không chọn được)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    # Rỗng = chọn cả danh sách; có tên = chỉ chọn object đó (bấm vào 1 dòng).
+    object_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        scene = context.scene
+        if self.object_name:
+            obj = context.view_layer.objects.get(self.object_name)
+            targets = [obj] if obj is not None else []
+            scene.gemc_missing_index = max(scene.gemc_missing.find(self.object_name), 0)
+        else:
+            targets = missing_objects(context)
+
+        visible = [o for o in targets if o.visible_get()]
+        if not visible:
+            self.report({'WARNING'}, "Không chọn được: object đang ẩn, đã xóa/đổi tên hoặc đã có mat")
+            return {'CANCELLED'}
+        for obj in context.view_layer.objects:
+            obj.select_set(False)
+        for obj in visible:
+            obj.select_set(True)
+        context.view_layer.objects.active = visible[0]
+        self.report({'INFO'}, "Đã chọn {} object ({} đang ẩn)".format(
+            len(visible), len(targets) - len(visible)))
+        return {'FINISHED'}
+
+
+class GEMC_OT_assign_missing(bpy.types.Operator):
+    bl_idname = "gemc.assign_missing"
+    bl_label = "Gán mat"
+    bl_description = "Gán material đã chọn cho mọi object trong danh sách thiếu mat"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.gemc_fill_material is not None and len(context.scene.gemc_missing) > 0
+
+    def execute(self, context):
+        mat = context.scene.gemc_fill_material
+        targets = missing_objects(context)
+        for obj in targets:
+            # Object dùng chung mesh: object trước đã gán vào mesh thì object này
+            # có mat luôn rồi -> bỏ qua để không thêm slot 2 lần.
+            # Mesh/object link từ file khác (library) không sửa được -> cũng bỏ qua.
+            if not is_missing_material(obj) or not (obj.is_editable and obj.data.is_editable):
+                continue
+            if obj.material_slots:
+                for slot in obj.material_slots:
+                    slot.material = mat
+            else:
+                obj.data.materials.append(mat)
+
+        # Kiểm tra lại đúng danh sách cũ (không quét theo vùng chọn hiện tại, vì vùng chọn có thể đã đổi).
+        remaining = missing_objects(context)
+        store_missing(context.scene, remaining)
+        done = len(targets) - len(remaining)
+        if remaining:
+            self.report({'WARNING'}, "Đã gán '{}' cho {} object, còn {} object không sửa được (link từ file khác)".format(
+                mat.name, done, len(remaining)))
+        else:
+            self.report({'INFO'}, "Đã gán '{}' cho {} object".format(mat.name, done))
+        return {'FINISHED'}
+
+
+class GEMC_UL_missing(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_property, index):
+        # Mỗi dòng là 1 nút: bấm vào để chọn object đó trong viewport.
+        layout.operator(GEMC_OT_select_missing.bl_idname, text=item.name, icon='MESH_DATA',
+                        emboss=False).object_name = item.name
+
+
+# ---------- Panel ----------
+
+class GEMC_PT_panel(bpy.types.Panel):
+    bl_label = "Game Engine Material Combiner"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GE Combiner"
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+
+        col = layout.column(align=True)
+        col.prop(scene, "gemc_max_size")
+        col.prop(scene, "gemc_padding")
+
+        layout.operator(GEMC_OT_detect_all.bl_idname, icon='VIEWZOOM')
+
+        row = layout.row()
+        row.scale_y = 1.5
+        row.operator(GEMC_OT_combine.bl_idname, icon='IMAGE_DATA')
+
+        # Tách atlas 1 mặt / 2 mặt (chạy sau Combine).
+        objects = selected_mesh_objects(context)
+        n_two = sum(1 for o in objects if o.get(TWO_SIDED_PROP))
+        col = layout.column(align=True)
+        row = col.row(align=True)
+        row.operator(GEMC_OT_mark_two_sided.bl_idname, text="Mark 2 Mặt").value = True
+        row.operator(GEMC_OT_mark_two_sided.bl_idname, text="Bỏ Mark").value = False
+        col.operator(GEMC_OT_split_two_sided.bl_idname, icon='MOD_SOLIDIFY')
+        col.label(text="Đánh dấu 2 mặt: {} / {} mesh".format(n_two, len(objects)))
+
+        # Tìm object chưa có mat và gán 1 mat thay thế.
+        box = layout.box()
+        box.label(text="Gán mat cho các obj này", icon='MATERIAL')
+        box.operator(GEMC_OT_check_missing.bl_idname, icon='VIEWZOOM')
+        if scene.gemc_missing_checked:
+            # Bấm vào tiêu đề để ẩn/hiện danh sách object thiếu mat.
+            box.prop(scene, "gemc_show_missing", text="Thiếu mat: {} obj".format(len(scene.gemc_missing)),
+                     icon='TRIA_DOWN' if scene.gemc_show_missing else 'TRIA_RIGHT', emboss=False)
+        if scene.gemc_missing and scene.gemc_show_missing:
+            box.template_list("GEMC_UL_missing", "", scene, "gemc_missing",
+                              scene, "gemc_missing_index", rows=3, maxrows=10)
+        if scene.gemc_missing:
+            box.operator(GEMC_OT_select_missing.bl_idname, icon='RESTRICT_SELECT_OFF')
+        box.prop(scene, "gemc_fill_material", text="Mat")
+        box.operator(GEMC_OT_assign_missing.bl_idname, icon='CHECKMARK')
+
+        # Xem trước material nào được gộp / bị bỏ qua (thay cho danh sách tick của add-on gốc).
+        box = layout.box()
+        # Bấm vào tiêu đề để ẩn/hiện danh sách; đang ẩn thì không cần phân tích material.
+        show = scene.gemc_show_selected
+        box.prop(scene, "gemc_show_selected", text="Đang chọn: {} mesh".format(len(objects)),
+                 icon='TRIA_DOWN' if show else 'TRIA_RIGHT', emboss=False)
+        for mat in collect_materials(objects) if show else ():
+            sources, reason, _ = analyze_material(mat)
+            if sources is not None:
+                box.label(text=mat.name, icon='CHECKMARK')
+            else:
+                box.label(text="{} — {}".format(mat.name, reason), icon='X')
+
+
+# ---------- Register ----------
+
+_classes = (
+    GEMC_OT_combine,
+    GEMC_OT_detect_all,
+    GEMC_OT_mark_two_sided,
+    GEMC_OT_split_two_sided,
+    GEMC_MissingItem,
+    GEMC_OT_check_missing,
+    GEMC_OT_select_missing,
+    GEMC_OT_assign_missing,
+    GEMC_UL_missing,
+    GEMC_PT_panel,
+)
+
+
+def register():
+    for c in _classes:
+        bpy.utils.register_class(c)
+    bpy.types.Scene.gemc_padding = IntProperty(
+        name="Padding (px)",
+        description=(
+            "Viền đệm quanh mỗi ảnh trong atlas, chống lem màu khi game engine tạo mipmap. "
+            "Ảnh được thu nhỏ một chút để chừa viền, 0 = giữ nguyên pixel"
+        ),
+        default=4,
+        min=0,
+        max=64,
+    )
+    bpy.types.Scene.gemc_max_size = EnumProperty(
+        name="Max Atlas Size",
+        description="Kích thước atlas tối đa (atlas thực tế là Power of 2 nhỏ nhất vừa đủ)",
+        items=[(str(s), str(s), "") for s in (1024, 2048, 4096, 8192, 16384)],
+        default="8192",
+    )
+    bpy.types.Scene.gemc_show_selected = BoolProperty(
+        name="Ẩn/hiện danh sách",
+        description="Ẩn/hiện danh sách material của các object đang chọn",
+        default=True,
+    )
+    bpy.types.Scene.gemc_show_missing = BoolProperty(
+        name="Ẩn/hiện danh sách",
+        description="Ẩn/hiện danh sách object thiếu mat",
+        default=True,
+    )
+    # Danh sách object thiếu mat + material dùng để gán.
+    bpy.types.Scene.gemc_missing = CollectionProperty(type=GEMC_MissingItem)
+    bpy.types.Scene.gemc_missing_index = IntProperty()
+    bpy.types.Scene.gemc_missing_checked = BoolProperty()  # đã bấm kiểm tra lần nào chưa
+    bpy.types.Scene.gemc_fill_material = PointerProperty(
+        name="Mat",
+        description="Material sẽ gán cho các object chưa có mat",
+        type=bpy.types.Material,
+    )
+
+
+def unregister():
+    del bpy.types.Scene.gemc_fill_material
+    del bpy.types.Scene.gemc_missing_checked
+    del bpy.types.Scene.gemc_missing_index
+    del bpy.types.Scene.gemc_missing
+    del bpy.types.Scene.gemc_show_missing
+    del bpy.types.Scene.gemc_show_selected
+    del bpy.types.Scene.gemc_max_size
+    del bpy.types.Scene.gemc_padding
+    for c in reversed(_classes):
+        bpy.utils.unregister_class(c)
+
+
+if __name__ == "__main__":
+    register()
