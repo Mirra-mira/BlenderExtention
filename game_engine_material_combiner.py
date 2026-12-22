@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Material Combiner",
     "author": "Assistant",
-    "version": (1, 3, 0),
+    "version": (1, 4, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > GE Combiner",
     "description": (
@@ -21,6 +21,8 @@ bl_info = {
 #                    nếu không -> material bị bỏ qua (giữ nguyên trên object).
 #      - Alpha / Metallic / Roughness: ảnh hoặc giá trị hằng trên socket.
 #      - Normal: Normal Map node <- Image Texture, hoặc Ucupaint baked; không có -> phẳng.
+#      - Material có texture LẶP (UV trải qua hơn 1 ô, hoặc node Mapping khác mặc định)
+#        không nằm được trong atlas -> bị bỏ qua, trừ khi bật "Ép gộp" trên panel.
 # 2. Mỗi nhóm material có cùng nguồn ảnh = 1 ô trong atlas, kích thước = ảnh Base Color.
 #    Padding nằm BÊN TRONG ô (ảnh thu nhỏ lại một chút + kéo dài mép) để tổng thể
 #    vẫn xếp khít kiểu Power of 2.
@@ -49,6 +51,7 @@ ATLAS_PROP = "gemc_atlas"
 
 LUMINANCE = np.array((0.2126, 0.7152, 0.0722), dtype=np.float32)
 FLAT_NORMAL = (0.5, 0.5, 1.0)  # normal map "phẳng" (không làm lệch bề mặt)
+UV_EPS = 0.001  # sai số UV: chạm mép 0 hoặc 1 không bị tính là vượt khoảng
 
 # (key, tên socket trên Principled BSDF, loại dữ liệu)
 #   color  = 3 kênh RGB, value = 1 kênh, normal = 3 kênh normal map
@@ -161,10 +164,38 @@ def _resolve_socket(socket, kind):
     return None, "'{}' nối từ node '{}' (không hỗ trợ)".format(socket.name, node.name)
 
 
+def _mapping_note(socket):
+    """Mô tả node Mapping khác mặc định đứng trước ảnh cắm vào socket, None nếu không có.
+
+    Atlas chỉ chuyển UV của mesh, không tính node Mapping -> gộp vào sẽ sai hình.
+    """
+    link = _incoming_link(socket)
+    if link and link.from_node.type == 'NORMAL_MAP':
+        link = _incoming_link(link.from_node.inputs["Color"])
+    if link is None or link.from_node.type != 'TEX_IMAGE':
+        return None
+    link = _incoming_link(link.from_node.inputs["Vector"])
+    if link is None or link.from_node.type != 'MAPPING' or link.from_node.mute:
+        return None
+
+    for inp in link.from_node.inputs:
+        if inp.name == "Vector" or not inp.enabled:
+            continue
+        if inp.is_linked:
+            return "Mapping {} nối node".format(inp.name)
+        # Ảnh là 2D nên trục Z của Location / Scale không có tác dụng.
+        values = tuple(inp.default_value) if inp.name == "Rotation" else tuple(inp.default_value)[:2]
+        default = 1.0 if inp.name == "Scale" else 0.0
+        if any(abs(v - default) > 1e-4 for v in values):
+            return "Mapping {} {}".format(inp.name, " x ".join("{:.3g}".format(v) for v in values))
+    return None
+
+
 def analyze_material(mat):
     """Trả về (sources, lý_do_bỏ_qua, cảnh_báo).
 
     sources: dict key map -> nguồn, hoặc None nếu material không hợp lệ.
+             Thêm sources["mapping"] = mô tả node Mapping khác mặc định (hoặc None).
     """
     tree = mat.node_tree if mat else None
     if tree is None:
@@ -181,7 +212,7 @@ def analyze_material(mat):
         return None, "Surface không nối từ Principled BSDF", []
     bsdf = link.from_node
 
-    sources = {}
+    sources = {"mapping": None}
     warnings = []
     for key, socket_name, kind in MAPS:
         socket = bsdf.inputs[socket_name]
@@ -194,6 +225,7 @@ def analyze_material(mat):
             warnings.append("{}: {}".format(mat.name, err))
             src = _const_source(socket, kind)
         sources[key] = src
+        sources["mapping"] = sources["mapping"] or _mapping_note(socket)
     return sources, None, warnings
 
 
@@ -213,6 +245,132 @@ def collect_materials(objects):
             if slot.material and slot.material.name not in seen:
                 seen[slot.material.name] = slot.material
     return list(seen.values())
+
+
+# ---------- Nhận ra texture lặp ----------
+
+def _loop_islands(mesh, uvs, loop_total):
+    """Số hiệu UV island của từng loop.
+
+    Hai mặt cùng island khi chung đỉnh VÀ chung UV tại đỉnh đó. Không dùng
+    bpy_extras.mesh_linked_uv_islands vì hàm đó chỉ so UV: 2 mảnh rời nhau tình cờ
+    chạm cùng 1 góc UV cũng bị gộp làm một -> báo lặp nhầm.
+    """
+    verts = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", verts)
+    keys = np.column_stack([verts, np.round(uvs.astype(np.float64), 5)])
+    _, corner = np.unique(keys, axis=0, return_inverse=True)
+    corner = corner.ravel()
+    starts = np.cumsum(loop_total) - loop_total
+
+    # Lan truyền số nhỏ nhất qua các mặt kề nhau đến khi không đổi nữa.
+    label = np.arange(corner.max() + 1)
+    while True:
+        face_min = np.minimum.reduceat(label[corner], starts)
+        new = label.copy()
+        np.minimum.at(new, corner, np.repeat(face_min, loop_total))
+        new = new[new]  # nhảy cóc để hội tụ nhanh trên island lớn
+        if np.array_equal(new, label):
+            return label[corner]
+        label = new
+
+
+def _uv_layout(mesh):
+    """Đọc UV đang active và xét từng island. Trả về (uvs, loop_mat, shift, tiled).
+
+    uvs:      mảng (số loop, 2)
+    loop_mat: material index của từng loop
+    shift:    số ô nguyên cần trừ để đưa island nằm trọn trong ô khác (vd U 1..2) về 0..1
+    tiled:    material index -> (lo, hi) của island vượt ô nhiều nhất = texture lặp
+    """
+    n_poly = len(mesh.polygons)
+    mat_index = np.empty(n_poly, dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", mat_index)
+    loop_total = np.empty(n_poly, dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", loop_total)
+    # Loop của các polygon nằm liên tiếp theo thứ tự polygon -> lặp lại material_index theo số loop.
+    loop_mat = np.repeat(mat_index, loop_total)
+
+    uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers.active.data.foreach_get("uv", uvs)
+    uvs = uvs.reshape(-1, 2)
+    shift = np.zeros_like(uvs)
+    if not np.any((uvs < -UV_EPS) | (uvs > 1 + UV_EPS)):
+        return uvs, loop_mat, shift, {}  # mọi UV trong 0..1 -> khỏi tìm island
+
+    # Nhóm = 1 island + 1 material (island có thể trải qua nhiều material).
+    island = _loop_islands(mesh, uvs, loop_total)
+    pairs, loop_group = np.unique(np.stack([island, loop_mat], axis=1), axis=0, return_inverse=True)
+    loop_group = loop_group.ravel()
+    lo = np.full((len(pairs), 2), np.inf, dtype=np.float32)
+    hi = -lo
+    np.minimum.at(lo, loop_group, uvs)
+    np.maximum.at(hi, loop_group, uvs)
+
+    tile = np.floor(lo + UV_EPS)
+    tile[(lo >= -UV_EPS) & (hi <= 1 + UV_EPS)] = 0  # đã nằm trong 0..1 thì để yên
+    crossing = np.any(hi > tile + 1 + UV_EPS, axis=1)
+    tile[crossing] = 0  # island lặp: không dời
+    shift = tile[loop_group]
+
+    tiled = {}
+    for g in np.flatnonzero(crossing):
+        slot = int(pairs[g, 1])
+        size = (hi[g] - lo[g]).max()
+        if slot not in tiled or size > (tiled[slot][1] - tiled[slot][0]).max():
+            tiled[slot] = (lo[g], hi[g])
+    return uvs, loop_mat, shift, tiled
+
+
+def find_tiled_materials(objects):
+    """Material hợp lệ nhưng có texture lặp: tên material -> (lý do, [tên object gây ra]).
+
+    Chỉ cần 1 object làm lặp là cả material bị tính là lặp.
+    Phải gọi ở Object Mode (trong Edit Mode, Blender không cho đọc UV từ mesh).
+    """
+    mapping = {}
+    for mat in collect_materials(objects):
+        sources = analyze_material(mat)[0]
+        if sources is not None:
+            mapping[mat.name] = sources["mapping"]
+
+    found = {}    # tên material -> [(độ lớn, lý do, tên object)]
+    layouts = {}  # tên mesh -> tiled (mesh dùng chung chỉ xét 1 lần)
+    for obj in objects:
+        mesh = obj.data
+        if not mesh.uv_layers.active:
+            continue
+        if mesh.name not in layouts:
+            layouts[mesh.name] = _uv_layout(mesh)[3]
+        for i, slot in enumerate(obj.material_slots):
+            name = slot.material.name if slot.material else None
+            if name not in mapping:
+                continue
+            if i in layouts[mesh.name]:
+                lo, hi = layouts[mesh.name][i]
+                reason = "U {:.4g}..{:.4g}, V {:.4g}..{:.4g}".format(lo[0], hi[0], lo[1], hi[1])
+                found.setdefault(name, []).append((float((hi - lo).max()), reason, obj.name))
+            elif mapping[name]:
+                found.setdefault(name, []).append((0.0, mapping[name], obj.name))
+
+    result = {}
+    for name, hits in found.items():
+        hits.sort(key=lambda h: h[0], reverse=True)  # object lặp nhiều nhất đứng đầu
+        result[name] = (hits[0][1], list(dict.fromkeys(h[2] for h in hits)))
+    return result
+
+
+def update_tiled(scene, objects):
+    """Tìm material lặp, ghi danh sách vào scene cho panel hiển thị. Trả về tên các material KHÔNG gộp."""
+    tiled = find_tiled_materials(objects)
+    scene.gemc_tiled.clear()
+    for name, (reason, object_names) in tiled.items():
+        item = scene.gemc_tiled.add()
+        item.name = name
+        item.reason = reason
+        item.objects = "\n".join(object_names)
+    scene.gemc_tiled_checked = True
+    return {name for name in tiled if not bpy.data.materials[name].gemc_force_atlas}
 
 
 # ---------- Xử lý ảnh (numpy) ----------
@@ -429,7 +587,8 @@ def _build_material(name, images, consts):
 # ---------- Chuyển UV & gộp slot ----------
 
 def _remap_mesh(obj, transforms, atlas_mat):
-    # transforms: tên material -> (ox, oy, sx, sy); UV mới = (ox + u*sx, oy + v*sy).
+    # transforms: tên material -> (ox, oy, sx, sy); UV mới = (ox + u*sx, oy + v*sy),
+    # sau khi island nằm trọn trong ô khác đã được dời về 0..1.
     # Trả về số UV nằm ngoài 0..1 (sẽ lấn sang ô bên cạnh trong atlas).
     mesh = obj.data
     slot_tf = {
@@ -440,30 +599,21 @@ def _remap_mesh(obj, transforms, atlas_mat):
     if not slot_tf:
         return 0
 
-    n_poly = len(mesh.polygons)
-    mat_index = np.empty(n_poly, dtype=np.int32)
-    mesh.polygons.foreach_get("material_index", mat_index)
-    loop_total = np.empty(n_poly, dtype=np.int32)
-    mesh.polygons.foreach_get("loop_total", loop_total)
-    # Loop của các polygon nằm liên tiếp theo thứ tự polygon -> lặp lại material_index theo số loop.
-    loop_mat = np.repeat(mat_index, loop_total)
-
+    uvs, loop_mat, shift, _ = _uv_layout(mesh)
     out_of_range = 0
-    uv_layer = mesh.uv_layers.active
-    uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
-    uv_layer.data.foreach_get("uv", uvs)
-    uvs = uvs.reshape(-1, 2)
     for i, (ox, oy, sx, sy) in slot_tf.items():
         sel = loop_mat == i
-        part = uvs[sel]
-        out_of_range += int(np.count_nonzero(np.any((part < -0.001) | (part > 1.001), axis=1)))
+        part = uvs[sel] - shift[sel]
+        out_of_range += int(np.count_nonzero(np.any((part < -UV_EPS) | (part > 1 + UV_EPS), axis=1)))
         uvs[sel, 0] = ox + part[:, 0] * sx
         uvs[sel, 1] = oy + part[:, 1] * sy
-    uv_layer.data.foreach_set("uv", uvs.ravel())
+    mesh.uv_layers.active.data.foreach_set("uv", uvs.ravel())
 
     # Gộp các slot dùng material atlas về 1 slot (Unity: 1 slot = 1 submesh = 1 draw call).
     indices = sorted(slot_tf)
     keep = indices[0]
+    mat_index = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", mat_index)
     mat_index[np.isin(mat_index, indices)] = keep
     mesh.polygons.foreach_set("material_index", mat_index)
     obj.material_slots[keep].material = atlas_mat
@@ -501,8 +651,14 @@ class GEMC_OT_combine(bpy.types.Operator):
         if not objects:
             self.report({'ERROR'}, "Chưa chọn object mesh nào")
             return {'CANCELLED'}
-        if not any(analyze_material(m)[0] for m in collect_materials(objects)):
+        valid = [m.name for m in collect_materials(objects) if analyze_material(m)[0]]
+        if not valid:
             self.report({'ERROR'}, "Không có material hợp lệ (Image/Ucupaint baked -> Principled -> Output)")
+            return {'CANCELLED'}
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')  # đọc UV phải ở Object Mode
+        if update_tiled(context.scene, objects).issuperset(valid):
+            self.report({'ERROR'}, "Mọi material hợp lệ đều có texture lặp, không có gì để gộp (xem danh sách trên panel)")
             return {'CANCELLED'}
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
@@ -531,9 +687,13 @@ class GEMC_OT_combine(bpy.types.Operator):
                 warnings.append("{}: không có UV map, bỏ qua object".format(obj.name))
 
         # 1. Phân tích material, gom các material có cùng nguồn ảnh vào cùng 1 ô.
+        #    Material có texture lặp thì giữ nguyên (material, slot và UV đều không đổi).
+        tiled = update_tiled(scene, objects)
         tiles = {}       # tuple nguồn -> danh sách tên material
         skipped = []
         for mat in collect_materials(objects):
+            if mat.name in tiled:
+                continue
             sources, reason, warns = analyze_material(mat)
             if sources is not None:
                 base_img = bpy.data.images[sources["base"][1]]
@@ -547,7 +707,7 @@ class GEMC_OT_combine(bpy.types.Operator):
             tiles.setdefault(key, []).append(mat.name)
 
         if not tiles:
-            self.report({'ERROR'}, "Không có material hợp lệ để gộp")
+            self.report({'ERROR'}, "Không có material hợp lệ để gộp ({} material có texture lặp)".format(len(tiled)))
             return {'CANCELLED'}
 
         tile_keys = list(tiles)
@@ -651,12 +811,16 @@ class GEMC_OT_combine(bpy.types.Operator):
             warnings.append("{} UV nằm ngoài 0..1 -> sẽ lấn sang ô khác trong atlas".format(out_of_range))
         for line in skipped:
             print("[GE Material Combiner] Bỏ qua:", line)
+        for name in sorted(tiled):
+            print("[GE Material Combiner] Texture lặp, không gộp:", name)
         for line in warnings:
             print("[GE Material Combiner] Cảnh báo:", line)
 
         msg = "Gộp {} material -> {}.png ({}x{})".format(len(transforms), base_name, width, height)
         if transparent_tiles:
             msg += " | Atlas có alpha: {} ô trong suốt".format(transparent_tiles)
+        if tiled:
+            msg += " | Không gộp {} material texture lặp".format(len(tiled))
         if skipped:
             msg += " | Bỏ qua {} material".format(len(skipped))
         if warnings:
@@ -710,7 +874,62 @@ class GEMC_OT_detect_all(bpy.types.Operator):
             return {'CANCELLED'}
 
         context.view_layer.objects.active = found[0]
-        self.report({'INFO'}, "Đã chọn {} object có material hợp lệ".format(len(found)))
+        tiled = update_tiled(context.scene, found)
+        self.report({'INFO'}, "Đã chọn {} object có material hợp lệ | {} material texture lặp sẽ không gộp".format(
+            len(found), len(tiled)))
+        return {'FINISHED'}
+
+
+class GEMC_TiledItem(bpy.types.PropertyGroup):
+    name: StringProperty()     # tên material có texture lặp
+    reason: StringProperty()   # khoảng UV hoặc node Mapping gây lặp
+    objects: StringProperty()  # tên các object gây ra, mỗi dòng 1 tên
+
+
+class GEMC_OT_check_tiled(bpy.types.Operator):
+    bl_idname = "gemc.check_tiled"
+    bl_label = "Kiểm tra texture lặp"
+    bl_description = (
+        "Tìm material có texture lặp (UV trải qua hơn 1 ô 0..1, hoặc node Mapping khác mặc định) "
+        "trên các object đang chọn. Combine cũng tự kiểm tra lại"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        objects = selected_mesh_objects(context)
+        if not objects:
+            self.report({'ERROR'}, "Chưa chọn object mesh nào")
+            return {'CANCELLED'}
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')  # đọc UV phải ở Object Mode
+        update_tiled(context.scene, objects)
+        self.report({'INFO'}, "{} material có texture lặp".format(len(context.scene.gemc_tiled)))
+        return {'FINISHED'}
+
+
+class GEMC_OT_select_tiled(bpy.types.Operator):
+    bl_idname = "gemc.select_tiled"
+    bl_label = "Chọn object gây lặp"
+    bl_description = "Chọn các object làm material này bị tính là texture lặp"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    material_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        item = context.scene.gemc_tiled.get(self.material_name)
+        names = item.objects.split("\n") if item else []
+        found = [context.view_layer.objects.get(n) for n in names]
+        visible = [o for o in found if o is not None and o.visible_get()]
+        if not visible:
+            self.report({'WARNING'}, "Không chọn được: object đang ẩn hoặc đã xóa/đổi tên")
+            return {'CANCELLED'}
+        for obj in context.view_layer.objects:
+            obj.select_set(obj in visible)
+        context.view_layer.objects.active = visible[0]
         return {'FINISHED'}
 
 
@@ -945,6 +1164,30 @@ class GEMC_PT_panel(bpy.types.Panel):
         row.scale_y = 1.5
         row.operator(GEMC_OT_combine.bl_idname, icon='IMAGE_DATA')
 
+        # Material có texture lặp: không gộp, trừ khi bật "Ép gộp".
+        # Đọc kết quả đã lưu (không xét UV ở đây vì panel vẽ lại liên tục, sẽ giật).
+        box = layout.box()
+        box.operator(GEMC_OT_check_tiled.bl_idname, icon='VIEWZOOM')
+        if scene.gemc_tiled_checked:
+            box.label(text="Texture lặp: {} mat".format(len(scene.gemc_tiled)))
+        tiled_names = set()  # material lặp và không ép gộp
+        for item in scene.gemc_tiled:
+            mat = bpy.data.materials.get(item.name)
+            if mat is None:
+                continue
+            if not mat.gemc_force_atlas:
+                tiled_names.add(mat.name)
+            names = item.objects.split("\n")
+            col = box.column(align=True)
+            row = col.row(align=True)
+            row.label(text=mat.name, icon='CHECKMARK' if mat.gemc_force_atlas else 'X')
+            row.prop(mat, "gemc_force_atlas", toggle=True)
+            # Bấm vào tên object để chọn các object gây lặp.
+            more = " +{} obj".format(len(names) - 1) if len(names) > 1 else ""
+            col.operator(GEMC_OT_select_tiled.bl_idname, text=names[0] + more,
+                         icon='RESTRICT_SELECT_OFF').material_name = item.name
+            col.label(text=item.reason)
+
         # Tách atlas 1 mặt / 2 mặt (chạy sau Combine).
         objects = selected_mesh_objects(context)
         n_two = sum(1 for o in objects if o.get(TWO_SIDED_PROP))
@@ -979,7 +1222,9 @@ class GEMC_PT_panel(bpy.types.Panel):
                  icon='TRIA_DOWN' if show else 'TRIA_RIGHT', emboss=False)
         for mat in collect_materials(objects) if show else ():
             sources, reason, _ = analyze_material(mat)
-            if sources is not None:
+            if mat.name in tiled_names:
+                box.label(text="{} — texture lặp".format(mat.name), icon='X')
+            elif sources is not None:
                 box.label(text=mat.name, icon='CHECKMARK')
             else:
                 box.label(text="{} — {}".format(mat.name, reason), icon='X')
@@ -990,6 +1235,9 @@ class GEMC_PT_panel(bpy.types.Panel):
 _classes = (
     GEMC_OT_combine,
     GEMC_OT_detect_all,
+    GEMC_TiledItem,
+    GEMC_OT_check_tiled,
+    GEMC_OT_select_tiled,
     GEMC_OT_mark_two_sided,
     GEMC_OT_split_two_sided,
     GEMC_MissingItem,
@@ -1030,6 +1278,14 @@ def register():
         description="Ẩn/hiện danh sách object thiếu mat",
         default=True,
     )
+    # Danh sách material có texture lặp (kết quả lần kiểm tra gần nhất).
+    bpy.types.Scene.gemc_tiled = CollectionProperty(type=GEMC_TiledItem)
+    bpy.types.Scene.gemc_tiled_checked = BoolProperty()
+    # Lưu trên chính material nên kiểm tra lại không mất lựa chọn.
+    bpy.types.Material.gemc_force_atlas = BoolProperty(
+        name="Ép gộp",
+        description="Vẫn gộp material này vào atlas dù texture lặp (phần UV ngoài 0..1 sẽ lấn sang ô khác)",
+    )
     # Danh sách object thiếu mat + material dùng để gán.
     bpy.types.Scene.gemc_missing = CollectionProperty(type=GEMC_MissingItem)
     bpy.types.Scene.gemc_missing_index = IntProperty()
@@ -1042,6 +1298,9 @@ def register():
 
 
 def unregister():
+    del bpy.types.Material.gemc_force_atlas
+    del bpy.types.Scene.gemc_tiled_checked
+    del bpy.types.Scene.gemc_tiled
     del bpy.types.Scene.gemc_fill_material
     del bpy.types.Scene.gemc_missing_checked
     del bpy.types.Scene.gemc_missing_index
