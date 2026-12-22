@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Material Combiner",
     "author": "Assistant",
-    "version": (1, 5, 0),
+    "version": (1, 5, 1),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > GE Combiner",
     "description": (
@@ -637,7 +637,8 @@ class GEMC_OT_combine(bpy.types.Operator):
     )
     bl_options = {'REGISTER', 'UNDO'}
 
-    # Hộp thoại Save As: có ô tên file; Blender tự nhớ thư mục + tên của lần trước.
+    # Hộp thoại Save As: có ô tên file; Blender tự nhớ tên của lần trước.
+    # Thư mục mở sẵn được đặt trong invoke().
     directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN'})
     filename: StringProperty(
         name="File Name",
@@ -662,6 +663,7 @@ class GEMC_OT_combine(bpy.types.Operator):
         if update_tiled(context.scene, objects).issuperset(valid):
             self.report({'ERROR'}, "Mọi material hợp lệ đều có texture lặp, không có gì để gộp (xem danh sách trên panel)")
             return {'CANCELLED'}
+        self.directory = start_directory(atlas_directory(context.scene)) or self.directory
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -1177,6 +1179,37 @@ def export_directory(scene):
     return os.path.normpath(folder) if folder else ""
 
 
+def start_directory(folder):
+    """Nơi mở sẵn hộp thoại chọn file: `folder` nếu có thật, không thì thư mục chứa file .blend.
+
+    File .blend chưa lưu -> '' (để Blender tự quyết định).
+    """
+    if not os.path.isdir(folder):
+        folder = os.path.dirname(bpy.data.filepath)
+    return os.path.join(folder, "") if folder else ""
+
+
+class GEMC_OT_pick_export_dir(bpy.types.Operator):
+    # Thay cho nút thư mục có sẵn của Blender, vì nút đó không cho đặt nơi mở ban đầu.
+    bl_idname = "gemc.pick_export_dir"
+    bl_label = "Chọn thư mục xuất"
+    bl_description = "Chọn thư mục ghi file FBX (mở sẵn tại thư mục đã chọn, hoặc thư mục chứa file .blend)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN'})
+    filter_folder: BoolProperty(default=True, options={'HIDDEN'})  # chỉ hiện thư mục
+
+    def invoke(self, context, event):
+        current = bpy.path.abspath(context.scene.gemc_export_dir)
+        self.directory = start_directory(current) or self.directory
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        context.scene.gemc_export_dir = self.directory
+        return {'FINISHED'}
+
+
 class GEMC_OT_set_export_dir(bpy.types.Operator):
     bl_idname = "gemc.set_export_dir"
     bl_label = "Đổi thư mục xuất"
@@ -1274,11 +1307,13 @@ class GEMC_PT_panel(bpy.types.Panel):
         # Thư mục xuất FBX: hiện nơi ghi của từng bộ xuất để không đè nhầm bản khác.
         box = layout.box()
         box.label(text="Thư mục xuất FBX", icon='EXPORT')
-        box.prop(scene, "gemc_export_dir", text="")
+        row = box.row(align=True)
+        row.prop(scene, "gemc_export_dir", text="")
+        row.operator(GEMC_OT_pick_export_dir.bl_idname, text="", icon='FILE_FOLDER')
         folder = export_directory(scene)
         if not scene.gemc_export_dir:
             box.label(text="Trống: dùng thư mục atlas" if folder else "Trống: chưa có thư mục atlas")
-        box.operator(GEMC_OT_set_export_dir.bl_idname, icon='FILE_FOLDER')
+        box.operator(GEMC_OT_set_export_dir.bl_idname, icon='CHECKMARK')
         for coll, exp in fbx_exporters():
             path = os.path.normpath(bpy.path.abspath(exp.filepath)) if exp.filepath else ""
             current = os.path.dirname(path)
@@ -1331,6 +1366,7 @@ _classes = (
     GEMC_TiledItem,
     GEMC_OT_check_tiled,
     GEMC_OT_select_tiled,
+    GEMC_OT_pick_export_dir,
     GEMC_OT_set_export_dir,
     GEMC_OT_mark_two_sided,
     GEMC_OT_split_two_sided,
@@ -1383,7 +1419,6 @@ def register():
     bpy.types.Scene.gemc_export_dir = StringProperty(
         name="Thư mục xuất",
         description="Thư mục ghi file FBX. Để trống = dùng chung thư mục với atlas",
-        subtype='DIR_PATH',
     )
     bpy.types.Scene.gemc_atlas_dir = StringProperty()  # Combine tự ghi, không hiện trên panel
     # Danh sách object thiếu mat + material dùng để gán.
