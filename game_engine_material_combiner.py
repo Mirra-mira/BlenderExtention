@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Material Combiner",
     "author": "Assistant",
-    "version": (1, 5, 2),
+    "version": (1, 5, 3),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > GE Combiner",
     "description": (
@@ -638,12 +638,12 @@ class GEMC_OT_combine(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     # Hộp thoại Save As: có ô tên file; Blender tự nhớ tên của lần trước.
-    # Thư mục mở sẵn được đặt trong invoke().
+    # Thư mục mở sẵn và tên lần đầu được đặt trong invoke().
     directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN'})
     filename: StringProperty(
         name="File Name",
         description="Tên file atlas (trùng tên sẽ bị ghi đè)",
-        default="Atlas.png",
+        subtype='FILE_NAME',
     )
     # Ô tên chuyển đỏ khi file đã tồn tại (cảnh báo sẽ ghi đè).
     check_existing: BoolProperty(default=True, options={'HIDDEN'})
@@ -664,6 +664,10 @@ class GEMC_OT_combine(bpy.types.Operator):
             self.report({'ERROR'}, "Mọi material hợp lệ đều có texture lặp, không có gì để gộp (xem danh sách trên panel)")
             return {'CANCELLED'}
         self.directory = start_directory(atlas_directory(context.scene)) or self.directory
+        # Đã đặt thư mục thì Blender không tự điền tên nữa -> ô tên trống, bấm Combine sẽ báo lỗi.
+        # Giữ tên lần trước; lần đầu lấy tên file .blend (vd "Guild Atlas.png").
+        blend_name = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0]
+        self.filename = self.filename or (blend_name or "Atlas") + ".png"
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -674,8 +678,11 @@ class GEMC_OT_combine(bpy.types.Operator):
 
         base_name = os.path.splitext(bpy.path.basename(self.filename))[0].strip()
         directory = bpy.path.abspath(self.directory)
-        if not base_name or not os.path.isdir(directory):
-            self.report({'ERROR'}, "Tên file hoặc thư mục không hợp lệ")
+        if not base_name:
+            self.report({'ERROR'}, "Chưa nhập tên file atlas")
+            return {'CANCELLED'}
+        if not os.path.isdir(directory):
+            self.report({'ERROR'}, "Thư mục lưu atlas không tồn tại: {}".format(directory))
             return {'CANCELLED'}
 
         # Sửa UV / material index phải ở Object Mode, nếu không Edit Mode sẽ ghi đè lại.
