@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Material Combiner",
     "author": "Assistant",
-    "version": (1, 4, 0),
+    "version": (1, 5, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > GE Combiner",
     "description": (
@@ -29,6 +29,8 @@ bl_info = {
 # 3. Xếp ô vào atlas Power of 2 nhỏ nhất vừa đủ, ghép pixel bằng numpy (không cần Pillow).
 # 4. Lưu PNG theo tên người dùng chọn (trùng thì ghi đè), tạo material cùng tên,
 #    chuyển UV vào vùng ô tương ứng, gộp các slot dùng material atlas thành 1 slot.
+# 5. (Nút riêng) Đổi thư mục của mọi Collection Exporter FBX trong file sang thư mục xuất,
+#    để trống thì dùng thư mục atlas. Chỉ đổi đường dẫn, không tự xuất.
 # =============================================================================
 
 import os
@@ -806,6 +808,8 @@ class GEMC_OT_combine(bpy.types.Operator):
             done_meshes.add(obj.data.name)
             out_of_range += _remap_mesh(obj, transforms, atlas_mat)
 
+        scene.gemc_atlas_dir = directory  # thư mục xuất FBX mặc định
+
         # 7. Báo cáo.
         if out_of_range:
             warnings.append("{} UV nằm ngoài 0..1 -> sẽ lấn sang ô khác trong atlas".format(out_of_range))
@@ -1142,6 +1146,75 @@ class GEMC_UL_missing(bpy.types.UIList):
                         emboss=False).object_name = item.name
 
 
+# ---------- Đổi thư mục xuất FBX ----------
+
+def fbx_exporters():
+    """[(collection, exporter)] của mọi Collection Exporter FBX trong file (bỏ collection link từ file khác)."""
+    return [
+        (coll, exp)
+        for coll in bpy.data.collections if coll.library is None
+        for exp in coll.exporters
+        if exp.export_properties and "fbx" in exp.export_properties.bl_rna.identifier.lower()
+    ]
+
+
+def atlas_directory(scene):
+    """Thư mục lưu atlas: lần Combine gần nhất, hoặc đọc từ ảnh của material atlas có sẵn. Không có -> ''."""
+    if scene.gemc_atlas_dir:
+        return scene.gemc_atlas_dir
+    # File đã Combine bằng bản addon cũ (chưa ghi lại thư mục).
+    for mat in bpy.data.materials:
+        if mat.get(ATLAS_PROP) and mat.node_tree:
+            for node in mat.node_tree.nodes:
+                if node.type == 'TEX_IMAGE' and node.image and node.image.filepath:
+                    return os.path.dirname(bpy.path.abspath(node.image.filepath))
+    return ""
+
+
+def export_directory(scene):
+    """Thư mục xuất FBX: ô trên panel, để trống thì dùng thư mục atlas."""
+    folder = bpy.path.abspath(scene.gemc_export_dir) or atlas_directory(scene)
+    return os.path.normpath(folder) if folder else ""
+
+
+class GEMC_OT_set_export_dir(bpy.types.Operator):
+    bl_idname = "gemc.set_export_dir"
+    bl_label = "Đổi thư mục xuất"
+    bl_description = (
+        "Đổi thư mục của mọi Collection Exporter FBX trong file này. "
+        "Giữ nguyên tên file và các thiết lập khác, không tự xuất"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        folder = export_directory(context.scene)
+        if not folder:
+            self.report({'ERROR'}, "Chưa chọn thư mục xuất và file này chưa Combine (không có thư mục atlas)")
+            return {'CANCELLED'}
+        if not os.path.isdir(folder):
+            self.report({'ERROR'}, "Thư mục không tồn tại: {}".format(folder))
+            return {'CANCELLED'}
+
+        # Exporter chưa đặt tên file -> lấy tên collection.
+        targets = [
+            (exp, bpy.path.basename(exp.filepath) or bpy.path.clean_name(coll.name) + ".fbx")
+            for coll, exp in fbx_exporters()
+        ]
+        if not targets:
+            self.report({'ERROR'}, "File này không có Collection Exporter FBX nào")
+            return {'CANCELLED'}
+        names = [name.lower() for _, name in targets]
+        if len(set(names)) < len(names):
+            # Trước đó nằm khác thư mục; dồn về 1 chỗ thì file này sẽ đè lên file kia.
+            self.report({'ERROR'}, "Có 2 bộ xuất trùng tên file, hãy đổi tên trước để không ghi đè nhau")
+            return {'CANCELLED'}
+
+        for exp, name in targets:
+            exp.filepath = os.path.join(folder, name)
+        self.report({'INFO'}, "Đã đổi {} bộ xuất FBX sang {}".format(len(targets), folder))
+        return {'FINISHED'}
+
+
 # ---------- Panel ----------
 
 class GEMC_PT_panel(bpy.types.Panel):
@@ -1198,6 +1271,26 @@ class GEMC_PT_panel(bpy.types.Panel):
         col.operator(GEMC_OT_split_two_sided.bl_idname, icon='MOD_SOLIDIFY')
         col.label(text="Đánh dấu 2 mặt: {} / {} mesh".format(n_two, len(objects)))
 
+        # Thư mục xuất FBX: hiện nơi ghi của từng bộ xuất để không đè nhầm bản khác.
+        box = layout.box()
+        box.label(text="Thư mục xuất FBX", icon='EXPORT')
+        box.prop(scene, "gemc_export_dir", text="")
+        folder = export_directory(scene)
+        if not scene.gemc_export_dir:
+            box.label(text="Trống: dùng thư mục atlas" if folder else "Trống: chưa có thư mục atlas")
+        box.operator(GEMC_OT_set_export_dir.bl_idname, icon='FILE_FOLDER')
+        for coll, exp in fbx_exporters():
+            path = os.path.normpath(bpy.path.abspath(exp.filepath)) if exp.filepath else ""
+            current = os.path.dirname(path)
+            same = bool(folder) and os.path.normcase(current) == os.path.normcase(folder)
+            col = box.column(align=True)
+            # Dấu tick = đang trỏ đúng thư mục xuất ở trên.
+            col.label(text="{}: {}".format(coll.name, os.path.basename(path) or "chưa đặt"),
+                      icon='CHECKMARK' if same else 'ERROR')
+            # Panel hẹp nên chỉ hiện 3 cấp thư mục cuối.
+            parts = current.split(os.sep)
+            col.label(text=current if len(parts) <= 3 else os.sep.join(["..."] + parts[-3:]))
+
         # Tìm object chưa có mat và gán 1 mat thay thế.
         box = layout.box()
         box.label(text="Gán mat cho các obj này", icon='MATERIAL')
@@ -1238,6 +1331,7 @@ _classes = (
     GEMC_TiledItem,
     GEMC_OT_check_tiled,
     GEMC_OT_select_tiled,
+    GEMC_OT_set_export_dir,
     GEMC_OT_mark_two_sided,
     GEMC_OT_split_two_sided,
     GEMC_MissingItem,
@@ -1286,6 +1380,12 @@ def register():
         name="Ép gộp",
         description="Vẫn gộp material này vào atlas dù texture lặp (phần UV ngoài 0..1 sẽ lấn sang ô khác)",
     )
+    bpy.types.Scene.gemc_export_dir = StringProperty(
+        name="Thư mục xuất",
+        description="Thư mục ghi file FBX. Để trống = dùng chung thư mục với atlas",
+        subtype='DIR_PATH',
+    )
+    bpy.types.Scene.gemc_atlas_dir = StringProperty()  # Combine tự ghi, không hiện trên panel
     # Danh sách object thiếu mat + material dùng để gán.
     bpy.types.Scene.gemc_missing = CollectionProperty(type=GEMC_MissingItem)
     bpy.types.Scene.gemc_missing_index = IntProperty()
@@ -1298,6 +1398,8 @@ def register():
 
 
 def unregister():
+    del bpy.types.Scene.gemc_atlas_dir
+    del bpy.types.Scene.gemc_export_dir
     del bpy.types.Material.gemc_force_atlas
     del bpy.types.Scene.gemc_tiled_checked
     del bpy.types.Scene.gemc_tiled
