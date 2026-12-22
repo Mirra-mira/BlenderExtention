@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Material Combiner",
     "author": "Assistant",
-    "version": (1, 2, 1),
+    "version": (1, 3, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > GE Combiner",
     "description": (
@@ -282,6 +282,35 @@ def _sample(src, w, h, channels, cache, is_base_color=False):
     return out
 
 
+def _bleed_rgb(rgb, alpha, steps=16):
+    """Tô màu cho pixel trong suốt bằng màu pixel đặc kế bên (kéo màu ra ngoài).
+
+    Pixel alpha = 0 không hiện nhưng khi game engine lọc bilinear / tạo mipmap,
+    màu của nó vẫn bị trộn vào mép -> nếu là đen sẽ ra viền tối quanh poster.
+    Kéo màu mép ra `steps` px, phần còn lại tô màu trung bình của vùng đặc.
+    Chỉ đổi RGB, alpha giữ nguyên (vùng trong suốt vẫn trong suốt).
+    """
+    solid = alpha[..., 0] > 0.01
+    if solid.all() or not solid.any():
+        return rgb
+    rgb = rgb.copy()
+    rgb[~solid] = 0.0
+    filled = solid.copy()
+    for _ in range(steps):
+        # Cộng màu 4 pixel lân cận đã có màu (pad cạnh để không tràn sang mép đối diện).
+        c = np.pad(rgb * filled[..., None], ((1, 1), (1, 1), (0, 0)))
+        n = np.pad(filled.astype(np.float32), 1)
+        acc = c[:-2, 1:-1] + c[2:, 1:-1] + c[1:-1, :-2] + c[1:-1, 2:]
+        cnt = n[:-2, 1:-1] + n[2:, 1:-1] + n[1:-1, :-2] + n[1:-1, 2:]
+        grow = ~filled & (cnt > 0)
+        if not grow.any():
+            break
+        rgb[grow] = acc[grow] / cnt[grow][:, None]
+        filled |= grow
+    rgb[~filled] = rgb[solid].mean(axis=0)
+    return rgb
+
+
 # ---------- Xếp ô vào atlas ----------
 
 def _shelf_pack(rects, width, height):
@@ -546,7 +575,10 @@ class GEMC_OT_combine(bpy.types.Operator):
 
         # 4. Ghép pixel.
         atlas = {"base": np.zeros((height, width, 4), dtype=np.float32)}
-        atlas["base"][..., 3] = 1.0
+        # Có material dùng alpha -> nền atlas trong suốt (vùng không có ô nào = alpha 0).
+        # Không có -> alpha = 1 toàn bộ như trước.
+        atlas["base"][..., 3] = 0.0 if need["alpha"] else 1.0
+        transparent_tiles = 0  # số ô có pixel trong suốt (để báo cáo)
         for key, _, kind in MAPS[2:]:
             if need[key]:
                 atlas[key] = np.zeros((height, width, MAP_CHANNELS[kind]), dtype=np.float32)
@@ -565,9 +597,14 @@ class GEMC_OT_combine(bpy.types.Operator):
                 # Kéo dài mép ảnh ra vùng padding để mipmap không lem màu ô bên cạnh.
                 target[y:y + h, x:x + w] = np.pad(data, ((pad, pad), (pad, pad), (0, 0)), mode='edge')
 
-            put(atlas["base"][..., :3], _sample(sources["base"], iw, ih, 3, cache, is_base_color=True))
+            rgb = _sample(sources["base"], iw, ih, 3, cache, is_base_color=True)
             if need["alpha"]:
-                put(atlas["base"][..., 3:], _sample(sources["alpha"], iw, ih, 1, cache))
+                alpha = _sample(sources["alpha"], iw, ih, 1, cache)
+                if alpha.min() < 0.99:
+                    transparent_tiles += 1
+                    rgb = _bleed_rgb(rgb, alpha)  # tránh viền tối quanh vùng trong suốt
+                put(atlas["base"][..., 3:], alpha)
+            put(atlas["base"][..., :3], rgb)
             for key, _, kind in MAPS[2:]:
                 if need[key]:
                     put(atlas[key], _sample(sources[key], iw, ih, MAP_CHANNELS[kind], cache))
@@ -618,6 +655,8 @@ class GEMC_OT_combine(bpy.types.Operator):
             print("[GE Material Combiner] Cảnh báo:", line)
 
         msg = "Gộp {} material -> {}.png ({}x{})".format(len(transforms), base_name, width, height)
+        if transparent_tiles:
+            msg += " | Atlas có alpha: {} ô trong suốt".format(transparent_tiles)
         if skipped:
             msg += " | Bỏ qua {} material".format(len(skipped))
         if warnings:
