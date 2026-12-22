@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Material Combiner",
     "author": "Assistant",
-    "version": (1, 5, 1),
+    "version": (1, 5, 2),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > GE Combiner",
     "description": (
@@ -921,11 +921,9 @@ class GEMC_OT_select_tiled(bpy.types.Operator):
 
     material_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
-    @classmethod
-    def poll(cls, context):
-        return context.mode == 'OBJECT'
-
     def execute(self, context):
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')  # chọn object phải ở Object Mode
         item = context.scene.gemc_tiled.get(self.material_name)
         names = item.objects.split("\n") if item else []
         found = [context.view_layer.objects.get(n) for n in names]
@@ -1275,7 +1273,9 @@ class GEMC_PT_panel(bpy.types.Panel):
         box = layout.box()
         box.operator(GEMC_OT_check_tiled.bl_idname, icon='VIEWZOOM')
         if scene.gemc_tiled_checked:
-            box.label(text="Texture lặp: {} mat".format(len(scene.gemc_tiled)))
+            # Bấm vào tiêu đề để ẩn/hiện danh sách material lặp.
+            box.prop(scene, "gemc_show_tiled", text="Texture lặp: {} mat".format(len(scene.gemc_tiled)),
+                     icon='TRIA_DOWN' if scene.gemc_show_tiled else 'TRIA_RIGHT', emboss=False)
         tiled_names = set()  # material lặp và không ép gộp
         for item in scene.gemc_tiled:
             mat = bpy.data.materials.get(item.name)
@@ -1283,6 +1283,8 @@ class GEMC_PT_panel(bpy.types.Panel):
                 continue
             if not mat.gemc_force_atlas:
                 tiled_names.add(mat.name)
+            if not scene.gemc_show_tiled:
+                continue  # đang thu gọn: chỉ cần tiled_names cho mục "Đang chọn"
             names = item.objects.split("\n")
             col = box.column(align=True)
             row = col.row(align=True)
@@ -1411,6 +1413,11 @@ def register():
     # Danh sách material có texture lặp (kết quả lần kiểm tra gần nhất).
     bpy.types.Scene.gemc_tiled = CollectionProperty(type=GEMC_TiledItem)
     bpy.types.Scene.gemc_tiled_checked = BoolProperty()
+    bpy.types.Scene.gemc_show_tiled = BoolProperty(
+        name="Ẩn/hiện danh sách",
+        description="Ẩn/hiện danh sách material có texture lặp",
+        default=False,
+    )
     # Lưu trên chính material nên kiểm tra lại không mất lựa chọn.
     bpy.types.Material.gemc_force_atlas = BoolProperty(
         name="Ép gộp",
@@ -1436,6 +1443,7 @@ def unregister():
     del bpy.types.Scene.gemc_atlas_dir
     del bpy.types.Scene.gemc_export_dir
     del bpy.types.Material.gemc_force_atlas
+    del bpy.types.Scene.gemc_show_tiled
     del bpy.types.Scene.gemc_tiled_checked
     del bpy.types.Scene.gemc_tiled
     del bpy.types.Scene.gemc_fill_material
