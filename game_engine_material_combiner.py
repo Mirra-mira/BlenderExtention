@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Material Combiner",
     "author": "Assistant",
-    "version": (1, 5, 3),
+    "version": (1, 5, 4),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > GE Combiner",
     "description": (
@@ -524,7 +524,10 @@ def _write_png(name, path, rgba, non_color):
         if img.packed_file:
             img.unpack(method='REMOVE')  # bỏ bản pack cũ, từ giờ dùng file trên đĩa
         if tuple(img.size) != (width, height):
-            img.scale(width, height)
+            # Atlas đổi kích thước, hoặc PNG cũ đã bị xóa (size = 0): tạo lại vùng nhớ trống
+            # đúng cỡ mới. Không dùng img.scale() vì mảng pixels vẫn giữ cỡ cũ -> ghi bị lỗi.
+            img.source = 'GENERATED'
+            img.generated_width, img.generated_height = width, height
 
     img.colorspace_settings.name = 'Non-Color' if non_color else 'sRGB'
     img.pixels.foreach_set(np.ascontiguousarray(rgba, dtype=np.float32).ravel())
