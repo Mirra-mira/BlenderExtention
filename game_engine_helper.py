@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Helper",
     "author": "Assistant",
-    "version": (2, 1, 1),
+    "version": (2, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > GE Helper",
     "description": (
@@ -35,6 +35,7 @@ bl_info = {
 #    rồi xuất FBX: Static 1 file, Dynamic 1 file, mỗi Prefab 1 file (origin giữa đáy).
 # 7. Nhân vật: quét modifier đang bật trên các object đang chọn (lấy body làm chuẩn), chọn
 #    Giữ / Bỏ từng modifier, rồi apply những cái được giữ mà vẫn còn shape key.
+#    Export tích "Là nhân vật": xuất rig + mesh + animation ra '<tên>.fbx', không có đuôi.
 # Tên file cũ (tới 2.1.0) là game_engine_material_combiner.py. idname và property vẫn là gemc.* / geh_*
 # để file .blend cũ không mất thiết lập.
 # =============================================================================
@@ -1484,8 +1485,11 @@ class _ExportState:
             ob.hide_viewport = viewport
 
 
-def _export_fbx(objects, filepath, bake_space_transform=False, embed_textures=True):
-    """Xuất đúng danh sách object qua 1 collection tạm (không đụng tới selection)."""
+def _export_fbx(objects, filepath, bake_space_transform=False, embed_textures=True, **overrides):
+    """Xuất đúng danh sách object qua 1 collection tạm (không đụng tới selection).
+
+    overrides: thiết lập FBX khác với FBX_SETTINGS (vd nhân vật cần thêm rig và animation).
+    """
     scene = bpy.context.scene
     tmp = bpy.data.collections.new(TEMP_COLLECTION)
     scene.collection.children.link(tmp)
@@ -1500,7 +1504,7 @@ def _export_fbx(objects, filepath, bake_space_transform=False, embed_textures=Tr
             bake_space_transform=bake_space_transform,
             path_mode='COPY' if embed_textures else 'STRIP',
             embed_textures=embed_textures,
-            **FBX_SETTINGS,
+            **{**FBX_SETTINGS, **overrides},
         )
     finally:
         bpy.data.collections.remove(tmp)
@@ -1673,11 +1677,19 @@ def character_meshes(context):
 
 
 def find_body(scene, objects):
-    """Object làm chuẩn: ô Body nếu đang được chọn; không thì tên có 'body', nhiều modifier nhất."""
-    if scene.geh_char_body in objects:
-        return scene.geh_char_body
+    """Object làm chuẩn: ô Body do người dùng chọn; không thì tên có 'body', nhiều modifier nhất.
+
+    Body do lần quét trước tự nhận thì nhận lại từ đầu, vì lần đó có thể chưa chọn đủ mesh
+    (vd chỉ chọn mesh đầu 'Akari_Body.001').
+    """
+    body = scene.geh_char_body
+    if body in objects and body.name != scene.geh_char_body_auto:
+        return body
     named = [o for o in objects if "body" in o.name.lower()]
-    return max(named or objects, key=lambda o: len(enabled_modifiers(o)))
+    # Bằng số modifier thì lấy mesh nhiều đỉnh hơn (thân thường nhiều hơn đầu).
+    body = max(named or objects, key=lambda o: (len(enabled_modifiers(o)), len(o.data.vertices)))
+    scene.geh_char_body_auto = body.name
+    return body
 
 
 class GEMC_CharModifier(bpy.types.PropertyGroup):
@@ -1902,6 +1914,74 @@ class GEMC_OT_apply_modifiers(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# ---------- Xuất FBX nhân vật ----------
+
+def character_rig(context):
+    """Rig để xuất: của object đang chọn (ưu tiên object active), không có thì của ô Body."""
+    active = context.active_object
+    candidates = [active] if active is not None and active.select_get() else []
+    candidates += context.selected_objects
+    if context.scene.geh_char_body is not None:
+        candidates.append(context.scene.geh_char_body)
+    for obj in candidates:
+        rig = obj if obj.type == 'ARMATURE' else obj.find_armature()
+        if rig is not None:
+            return rig
+    return None
+
+
+def rig_meshes(scene, rig):
+    """Mesh đang hiện, đi theo rig (qua modifier Armature hoặc gắn thẳng vào rig / xương)."""
+    return [o for o in scene.objects if o.type == 'MESH' and o.visible_get()
+            and (o.parent == rig or o.find_armature() == rig)]
+
+
+class GEMC_OT_export_character(bpy.types.Operator):
+    bl_idname = "gemc.export_character"
+    bl_label = "Xuất FBX nhân vật"
+    bl_description = (
+        "Xuất rig, các mesh đang hiện của rig và mọi action ra '<tên>.fbx' (không có đuôi). "
+        "Ghi đè file cũ, không sửa object trong scene"
+    )
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        scene = context.scene
+        folder = export_directory(scene)
+        if not folder or not os.path.isdir(folder):
+            self.report({'ERROR'}, "Chưa chọn thư mục xuất, hoặc thư mục không tồn tại: {}".format(folder))
+            return {'CANCELLED'}
+        rig = character_rig(context)
+        meshes = rig_meshes(scene, rig) if rig is not None else []
+        if not meshes:
+            self.report({'ERROR'}, "Chưa thấy nhân vật: hãy chọn rig hoặc 1 mesh của nhân vật")
+            return {'CANCELLED'}
+        # FBX của Blender bỏ qua modifier trên mesh có shape key, còn mesh khác thì vẫn apply
+        # -> các phần sẽ không khớp nhau, nên phải apply ở panel Nhân vật trước.
+        pending = [o.name for o in meshes if any(m.type != 'ARMATURE' for m in enabled_modifiers(o))]
+        if pending:
+            self.report({'ERROR'}, "Còn modifier chưa apply ở panel Nhân vật: {}".format(", ".join(pending)))
+            return {'CANCELLED'}
+
+        path = os.path.join(folder, export_base_name(scene) + ".fbx")
+        objects = [rig] + meshes
+        with _ExportState(objects):
+            _export_fbx(
+                objects, path, embed_textures=False,
+                object_types={'ARMATURE', 'MESH'},
+                add_leaf_bones=False,
+                bake_anim=True,
+                bake_anim_use_all_actions=True,  # mỗi action thành 1 clip trong Unity
+                bake_anim_use_nla_strips=False,
+            )
+        self.report({'INFO'}, "Đã xuất {}: {} + {} mesh".format(path, rig.name, len(meshes)))
+        return {'FINISHED'}
+
+
 # ---------- Panel ----------
 
 def _section(layout, idname, title, icon, default_closed=False):
@@ -2119,8 +2199,19 @@ class GEMC_PT_export(bpy.types.Panel):
         # Xuất theo phân loại Static / Dynamic / Prefab vào cùng thư mục ở trên.
         box = layout.box()
         box.prop(scene, "geh_export_name", text="Tên")
+        box.prop(scene, "geh_export_character")
         base = export_base_name(scene)
         col = box.column(align=True)
+        if scene.geh_export_character:
+            # Nhân vật: 1 file, không có đuôi Static / Dynamic.
+            rig = character_rig(context)
+            col.label(text="{}.fbx".format(base))
+            col.label(text="{} + {} mesh, kèm animation".format(rig.name, len(rig_meshes(scene, rig)))
+                      if rig is not None else "Chọn rig hoặc 1 mesh của nhân vật")
+            row = box.row()
+            row.scale_y = 1.3
+            row.operator(GEMC_OT_export_character.bl_idname, icon='EXPORT')
+            return
         col.label(text="{} Static.fbx / {} Dynamic.fbx".format(base, base))
         col.label(text="{}/<tên món>.fbx (origin giữa đáy)".format(PREFAB_FOLDER))
         row = box.row()
@@ -2151,6 +2242,7 @@ _classes = (
     GEMC_CharModifier,
     GEMC_OT_scan_modifiers,
     GEMC_OT_apply_modifiers,
+    GEMC_OT_export_character,
     GEMC_PT_panel,
     GEMC_PT_character,
     GEMC_PT_export,
@@ -2224,6 +2316,10 @@ def register():
         name="Tên file",
         description="Tên gốc của FBX: '<tên> Static.fbx', '<tên> Dynamic.fbx'. Để trống = tên file .blend",
     )
+    bpy.types.Scene.geh_export_character = BoolProperty(
+        name="Là nhân vật",
+        description="Xuất '<tên>.fbx' gồm rig, mesh và animation, không thêm đuôi Static / Dynamic",
+    )
     # Nhân vật: danh sách modifier của lần quét gần nhất + lựa chọn Giữ / Bỏ.
     bpy.types.Scene.geh_char_body = PointerProperty(
         name="Body",
@@ -2234,6 +2330,7 @@ def register():
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == 'MESH',
     )
+    bpy.types.Scene.geh_char_body_auto = StringProperty()  # tên body do addon tự nhận, không hiện trên panel
     bpy.types.Scene.geh_char_modifiers = CollectionProperty(type=GEMC_CharModifier)
     bpy.types.Scene.geh_char_backup = BoolProperty(
         name="Cất bản gốc",
@@ -2245,7 +2342,9 @@ def register():
 def unregister():
     del bpy.types.Scene.geh_char_backup
     del bpy.types.Scene.geh_char_modifiers
+    del bpy.types.Scene.geh_char_body_auto
     del bpy.types.Scene.geh_char_body
+    del bpy.types.Scene.geh_export_character
     del bpy.types.Scene.geh_export_name
     for prop in (r[3] for r in ROLES):
         delattr(bpy.types.Scene, prop)
