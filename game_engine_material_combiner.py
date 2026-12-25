@@ -1,13 +1,13 @@
 bl_info = {
     "name": "Game Engine Helper",
     "author": "Assistant",
-    "version": (2, 0, 1),
+    "version": (2, 1, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > GE Helper",
     "description": (
         "Chuẩn bị scene cho Unity/game engine: gộp material Image/Ucupaint baked thành "
         "atlas Power of 2, mark 2 mặt, kiểm tra texture lặp, gán mat cho obj thiếu mat, "
-        "phân loại Static / Dynamic / Prefab và xuất FBX theo phân loại"
+        "phân loại Static / Dynamic / Prefab, apply modifier nhân vật giữ shape key và xuất FBX"
     ),
     "category": "Material",
 }
@@ -33,6 +33,8 @@ bl_info = {
 #    để trống thì dùng thư mục atlas. Chỉ đổi đường dẫn, không tự xuất.
 # 6. Phân loại Static / Dynamic / Prefab (obj["geh_role"]) + chuyển vào collection cùng tên,
 #    rồi xuất FBX: Static 1 file, Dynamic 1 file, mỗi Prefab 1 file (origin giữa đáy).
+# 7. Nhân vật: quét modifier đang bật trên các object đang chọn (lấy body làm chuẩn), chọn
+#    Giữ / Bỏ từng modifier, rồi apply những cái được giữ mà vẫn còn shape key.
 # Tên file / idname vẫn là game_engine_material_combiner / gemc.* để không hỏng file cũ.
 # =============================================================================
 
@@ -1648,6 +1650,257 @@ class GEMC_OT_export_roles(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# ---------- Nhân vật: apply modifier mà vẫn giữ shape key ----------
+# Blender không cho apply modifier trên mesh có shape key. Cách làm ở đây:
+#   1. Tạo bản sao tạm không có shape key, chỉ còn các modifier cần apply.
+#   2. Đưa tọa độ của từng shape key vào bản sao, cho modifier tính, lấy tọa độ kết quả.
+#   3. Dựng lại shape key trên mesh mới từ các tọa độ đó.
+# Modifier Armature được giữ thì vẫn là modifier (không apply), vì apply sẽ mất liên kết với rig.
+# Subdivision dùng cấp của viewport (cấp đang thấy trên màn hình), không phải cấp render.
+
+CHAR_BACKUP_COLLECTION = "Nhân vật gốc"
+CHAR_BACKUP_SUFFIX = "_goc"
+
+
+def enabled_modifiers(obj):
+    """Modifier đang bật ở viewport hoặc render (vd Solidify viền thường chỉ bật render)."""
+    return [m for m in obj.modifiers if m.show_viewport or m.show_render]
+
+
+def character_meshes(context):
+    return [o for o in selected_mesh_objects(context) if o.library is None and enabled_modifiers(o)]
+
+
+def find_body(scene, objects):
+    """Object làm chuẩn: ô Body nếu đang được chọn; không thì tên có 'body', nhiều modifier nhất."""
+    if scene.geh_char_body in objects:
+        return scene.geh_char_body
+    named = [o for o in objects if "body" in o.name.lower()]
+    return max(named or objects, key=lambda o: len(enabled_modifiers(o)))
+
+
+class GEMC_CharModifier(bpy.types.PropertyGroup):
+    # name (có sẵn) = tên modifier. Modifier cùng tên + cùng loại trên các object dùng chung 1 lựa chọn.
+    mod_type: StringProperty()
+    info: StringProperty()
+    on_body: BoolProperty()
+    choice: EnumProperty(
+        name="Lựa chọn",
+        items=(
+            ('KEEP', "Giữ", "Apply vào mesh, vẫn còn shape key (riêng Armature được giữ nguyên để rig chạy)"),
+            ('DROP', "Bỏ", "Xóa modifier, không apply"),
+        ),
+        default='KEEP',
+    )
+
+
+class GEMC_OT_scan_modifiers(bpy.types.Operator):
+    bl_idname = "gemc.scan_modifiers"
+    bl_label = "Quét modifier"
+    bl_description = (
+        "Liệt kê modifier đang bật (viewport hoặc render) trên các object đang chọn, "
+        "modifier của body đứng trước"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(selected_mesh_objects(context))
+
+    def execute(self, context):
+        scene = context.scene
+        objects = character_meshes(context)
+        if not objects:
+            self.report({'WARNING'}, "Các object đang chọn không có modifier nào đang bật")
+            return {'CANCELLED'}
+        body = find_body(scene, objects)
+        scene.geh_char_body = body
+
+        # Quét lại thì vẫn nhớ lựa chọn cũ. Solidify (viền) mặc định Bỏ.
+        old = {(i.mod_type, i.name): i.choice for i in scene.geh_char_modifiers}
+        found = {}
+        for obj in [body] + [o for o in objects if o != body]:
+            for mod in enabled_modifiers(obj):
+                found.setdefault((mod.type, mod.name), (obj, mod))
+        scene.geh_char_modifiers.clear()
+        for key, (obj, mod) in found.items():
+            item = scene.geh_char_modifiers.add()
+            item.mod_type, item.name = key
+            item.on_body = obj == body
+            item.choice = old.get(key, 'DROP' if mod.type == 'SOLIDIFY' else 'KEEP')
+            if mod.type == 'SUBSURF':
+                item.info = "cấp {}".format(mod.levels)
+            elif not mod.show_viewport:
+                item.info = "chỉ bật render"
+        self.report({'INFO'}, "Chuẩn: {}. {} modifier trên {} object".format(
+            body.name, len(found), len(objects)))
+        return {'FINISHED'}
+
+
+def _evaluate_shapes(context, obj, applied):
+    """Tính mesh sau modifier. Trả về (mesh mới, [tọa độ từng shape key]); không sửa obj."""
+    src = obj.data
+    keys = src.shape_keys.key_blocks if src.shape_keys else []
+    tmp = obj.copy()
+    tmp.data = src.copy()
+    result = None
+    try:
+        tmp.animation_data_clear()
+        tmp.shape_key_clear()
+        for mod in list(tmp.modifiers):
+            if mod.name in applied:
+                mod.show_viewport = True
+            else:
+                tmp.modifiers.remove(mod)
+        context.scene.collection.objects.link(tmp)
+        tmp.hide_viewport = False
+
+        def evaluate(key):
+            if key is not None:
+                co = np.empty(len(src.vertices) * 3, dtype=np.float32)
+                key.data.foreach_get("co", co)
+                tmp.data.vertices.foreach_set("co", co)
+                tmp.data.update()
+            depsgraph = context.evaluated_depsgraph_get()
+            return bpy.data.meshes.new_from_object(
+                tmp.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+
+        result = evaluate(src.shape_keys.reference_key if keys else None)
+        shapes = []
+        for key in keys:
+            mesh = evaluate(key)
+            same = len(mesh.vertices) == len(result.vertices)
+            co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+            mesh.vertices.foreach_get("co", co)
+            bpy.data.meshes.remove(mesh)
+            if not same:
+                raise ValueError("{}: shape key '{}' làm số đỉnh thay đổi sau modifier "
+                                 "(thường do Mirror Merge, Weld hoặc Decimate)".format(obj.name, key.name))
+            shapes.append(co)
+        return result, shapes
+    except Exception:
+        if result is not None:
+            bpy.data.meshes.remove(result)
+        raise
+    finally:
+        tmp_mesh = tmp.data
+        bpy.data.objects.remove(tmp)
+        bpy.data.meshes.remove(tmp_mesh)
+
+
+def _rebuild_shape_keys(obj, old, shapes):
+    """Dựng lại shape key trên mesh mới của obj: tên, thứ tự, giá trị, action và driver."""
+    for key, co in zip(old.key_blocks, shapes):
+        obj.shape_key_add(name=key.name, from_mix=False).data.foreach_set("co", co)
+    new = obj.data.shape_keys
+    for key, src in zip(new.key_blocks, old.key_blocks):
+        key.slider_min, key.slider_max = src.slider_min, src.slider_max
+        key.value = src.value
+        key.mute = src.mute
+        key.vertex_group = src.vertex_group
+        key.interpolation = src.interpolation
+        key.relative_key = new.key_blocks[src.relative_key.name]
+    new.use_relative = old.use_relative
+    name, old.name = old.name, old.name + CHAR_BACKUP_SUFFIX
+    new.name = name
+    anim = old.animation_data
+    if anim is not None:
+        target = new.animation_data_create()
+        target.action = anim.action
+        if anim.action is not None and anim.action_slot is not None:
+            target.action_slot = anim.action_slot
+        for driver in anim.drivers:
+            target.drivers.from_existing(src_driver=driver)
+
+
+def _backup_collection(scene):
+    coll = bpy.data.collections.get(CHAR_BACKUP_COLLECTION)
+    if coll is None:
+        coll = bpy.data.collections.new(CHAR_BACKUP_COLLECTION)
+    if coll not in scene.collection.children_recursive:
+        scene.collection.children.link(coll)
+    coll.hide_viewport = coll.hide_render = True
+    return coll
+
+
+class GEMC_OT_apply_modifiers(bpy.types.Operator):
+    bl_idname = "gemc.apply_modifiers"
+    bl_label = "Apply, giữ shape key"
+    bl_description = (
+        "Trên các object đang chọn: apply modifier chọn Giữ (vẫn còn shape key), xóa modifier chọn Bỏ. "
+        "Armature chọn Giữ vẫn là modifier để rig chạy"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.mode == 'OBJECT' and bool(context.scene.geh_char_modifiers)
+                and bool(selected_mesh_objects(context)))
+
+    def execute(self, context):
+        scene = context.scene
+        choices = {(i.mod_type, i.name): i.choice for i in scene.geh_char_modifiers}
+        objects = character_meshes(context)
+        if not objects:
+            self.report({'WARNING'}, "Các object đang chọn không có modifier nào đang bật")
+            return {'CANCELLED'}
+        for obj in objects:
+            for mod in enabled_modifiers(obj):
+                if (mod.type, mod.name) not in choices:
+                    self.report({'ERROR'}, "{}: modifier '{}' chưa có trong danh sách, hãy Quét lại".format(
+                        obj.name, mod.name))
+                    return {'CANCELLED'}
+
+        # Tính hết trước rồi mới thay mesh: có lỗi giữa chừng thì chưa object nào bị sửa.
+        results = []
+        simplify = scene.render.use_simplify
+        scene.render.use_simplify = False  # Simplify làm giảm cấp Subdivision
+        context.window_manager.progress_begin(0, len(objects))
+        try:
+            for i, obj in enumerate(objects):
+                applied = {m.name for m in enabled_modifiers(obj)
+                           if m.type != 'ARMATURE' and choices[(m.type, m.name)] == 'KEEP'}
+                results.append((obj, applied, *_evaluate_shapes(context, obj, applied)))
+                context.window_manager.progress_update(i + 1)
+        except (ValueError, RuntimeError) as error:
+            for _, _, mesh, _ in results:
+                bpy.data.meshes.remove(mesh)
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        finally:
+            scene.render.use_simplify = simplify
+            context.window_manager.progress_end()
+
+        n_keys = 0
+        for obj, applied, mesh, shapes in results:
+            old = obj.data
+            if scene.geh_char_backup:
+                # Bản gốc giữ mesh cũ + đủ modifier, nằm trong collection ẩn.
+                backup = obj.copy()
+                backup.name = obj.name + CHAR_BACKUP_SUFFIX
+                # Gỡ khỏi rig (vẫn đứng nguyên chỗ, Armature vẫn trỏ tới rig) và bỏ phân loại,
+                # để mark / xuất FBX theo rig không kéo bản gốc theo.
+                backup.parent = None
+                backup.matrix_world = obj.matrix_world
+                for prop in (ROLE_PROP, PREV_COLL_PROP):
+                    if prop in backup:
+                        del backup[prop]
+                _backup_collection(scene).objects.link(backup)
+            name, old.name = old.name, old.name + CHAR_BACKUP_SUFFIX
+            obj.data = mesh
+            mesh.name = name
+            for mod in list(enabled_modifiers(obj)):
+                if mod.name in applied or choices[(mod.type, mod.name)] == 'DROP':
+                    obj.modifiers.remove(mod)
+            if shapes:
+                _rebuild_shape_keys(obj, old.shape_keys, shapes)
+                n_keys += len(shapes)
+            if old.users == 0:
+                bpy.data.meshes.remove(old)
+        self.report({'INFO'}, "Đã apply {} object, giữ {} shape key".format(len(results), n_keys))
+        return {'FINISHED'}
+
+
 # ---------- Panel ----------
 
 def _section(layout, idname, title, icon, default_closed=False):
@@ -1657,11 +1910,14 @@ def _section(layout, idname, title, icon, default_closed=False):
     return body
 
 
+# Tab GE Helper có 3 panel: Môi trường, Nhân vật, Export.
+
 class GEMC_PT_panel(bpy.types.Panel):
-    bl_label = "Game Engine Helper"
+    bl_label = "Môi trường"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "GE Helper"
+    bl_order = 0
 
     def draw(self, context):
         layout = self.layout
@@ -1687,9 +1943,6 @@ class GEMC_PT_panel(bpy.types.Panel):
         body = _section(layout, "geh_roles", "Phân loại Static / Dynamic / Prefab", 'OUTLINER_COLLECTION')
         if body:
             self.draw_roles(body, context)
-        body = _section(layout, "geh_export", "Xuất FBX", 'EXPORT')
-        if body:
-            self.draw_export(body, scene)
 
     def draw_atlas(self, layout, scene, objects, tiled_names):
         col = layout.column(align=True)
@@ -1782,7 +2035,65 @@ class GEMC_PT_panel(bpy.types.Panel):
                          icon='RESTRICT_SELECT_OFF').material_name = item.name
             col.label(text=item.reason)
 
-    def draw_export(self, layout, scene):
+    def draw_missing(self, layout, scene):
+        # Tìm object chưa có mat và gán 1 mat thay thế.
+        box = layout
+        box.operator(GEMC_OT_check_missing.bl_idname, icon='VIEWZOOM')
+        if scene.gemc_missing_checked:
+            # Bấm vào tiêu đề để ẩn/hiện danh sách object thiếu mat.
+            box.prop(scene, "gemc_show_missing", text="Thiếu mat: {} obj".format(len(scene.gemc_missing)),
+                     icon='TRIA_DOWN' if scene.gemc_show_missing else 'TRIA_RIGHT', emboss=False)
+        if scene.gemc_missing and scene.gemc_show_missing:
+            box.template_list("GEMC_UL_missing", "", scene, "gemc_missing",
+                              scene, "gemc_missing_index", rows=3, maxrows=10)
+        if scene.gemc_missing:
+            box.operator(GEMC_OT_select_missing.bl_idname, icon='RESTRICT_SELECT_OFF')
+        box.prop(scene, "gemc_fill_material", text="Mat")
+        box.operator(GEMC_OT_assign_missing.bl_idname, icon='CHECKMARK')
+
+
+class GEMC_PT_character(bpy.types.Panel):
+    bl_label = "Nhân vật"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GE Helper"
+    bl_order = 1
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        layout.prop(scene, "geh_char_body", text="Body")
+        layout.operator(GEMC_OT_scan_modifiers.bl_idname, icon='VIEWZOOM')
+        items = scene.geh_char_modifiers
+        if not items:
+            return
+        for on_body, title in ((True, "Modifier của body:"), (False, "Chỉ có trên object khác:")):
+            group = [i for i in items if i.on_body == on_body]
+            if not group:
+                continue
+            col = layout.box().column(align=True)
+            col.label(text=title)
+            for item in group:
+                split = col.split(factor=0.6)
+                info = "giữ cho rig" if item.mod_type == 'ARMATURE' and item.choice == 'KEEP' else item.info
+                split.label(text="{} ({})".format(item.name, info) if info else item.name)
+                split.row(align=True).prop(item, "choice", expand=True)
+        layout.prop(scene, "geh_char_backup")
+        row = layout.row()
+        row.scale_y = 1.3
+        row.operator(GEMC_OT_apply_modifiers.bl_idname, icon='CHECKMARK')
+
+
+class GEMC_PT_export(bpy.types.Panel):
+    bl_label = "Export"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GE Helper"
+    bl_order = 2
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
         # Thư mục xuất FBX: hiện nơi ghi của từng bộ xuất để không đè nhầm bản khác.
         box = layout
         row = box.row(align=True)
@@ -1815,22 +2126,6 @@ class GEMC_PT_panel(bpy.types.Panel):
         row.scale_y = 1.3
         row.operator(GEMC_OT_export_roles.bl_idname, icon='EXPORT')
 
-    def draw_missing(self, layout, scene):
-        # Tìm object chưa có mat và gán 1 mat thay thế.
-        box = layout
-        box.operator(GEMC_OT_check_missing.bl_idname, icon='VIEWZOOM')
-        if scene.gemc_missing_checked:
-            # Bấm vào tiêu đề để ẩn/hiện danh sách object thiếu mat.
-            box.prop(scene, "gemc_show_missing", text="Thiếu mat: {} obj".format(len(scene.gemc_missing)),
-                     icon='TRIA_DOWN' if scene.gemc_show_missing else 'TRIA_RIGHT', emboss=False)
-        if scene.gemc_missing and scene.gemc_show_missing:
-            box.template_list("GEMC_UL_missing", "", scene, "gemc_missing",
-                              scene, "gemc_missing_index", rows=3, maxrows=10)
-        if scene.gemc_missing:
-            box.operator(GEMC_OT_select_missing.bl_idname, icon='RESTRICT_SELECT_OFF')
-        box.prop(scene, "gemc_fill_material", text="Mat")
-        box.operator(GEMC_OT_assign_missing.bl_idname, icon='CHECKMARK')
-
 
 # ---------- Register ----------
 
@@ -1852,7 +2147,12 @@ _classes = (
     GEMC_OT_mark_role,
     GEMC_OT_select_role,
     GEMC_OT_export_roles,
+    GEMC_CharModifier,
+    GEMC_OT_scan_modifiers,
+    GEMC_OT_apply_modifiers,
     GEMC_PT_panel,
+    GEMC_PT_character,
+    GEMC_PT_export,
 )
 
 
@@ -1923,9 +2223,28 @@ def register():
         name="Tên file",
         description="Tên gốc của FBX: '<tên> Static.fbx', '<tên> Dynamic.fbx'. Để trống = tên file .blend",
     )
+    # Nhân vật: danh sách modifier của lần quét gần nhất + lựa chọn Giữ / Bỏ.
+    bpy.types.Scene.geh_char_body = PointerProperty(
+        name="Body",
+        description=(
+            "Object lấy làm chuẩn khi quét modifier. Để trống = tự tìm trong các object đang chọn "
+            "(tên có 'body', nhiều modifier nhất)"
+        ),
+        type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == 'MESH',
+    )
+    bpy.types.Scene.geh_char_modifiers = CollectionProperty(type=GEMC_CharModifier)
+    bpy.types.Scene.geh_char_backup = BoolProperty(
+        name="Cất bản gốc",
+        description="Cất bản sao còn đủ modifier vào collection ẩn '{}'".format(CHAR_BACKUP_COLLECTION),
+        default=True,
+    )
 
 
 def unregister():
+    del bpy.types.Scene.geh_char_backup
+    del bpy.types.Scene.geh_char_modifiers
+    del bpy.types.Scene.geh_char_body
     del bpy.types.Scene.geh_export_name
     for prop in (r[3] for r in ROLES):
         delattr(bpy.types.Scene, prop)
