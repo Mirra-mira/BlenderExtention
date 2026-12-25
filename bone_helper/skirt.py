@@ -255,10 +255,11 @@ def build(context, ob, picks):
 
 
 def run_safely(op, context, func):
-    from . import hair          # hair imports this module
+    from . import colours, hair     # both import this module
     try:
         hair.require_live(C.require_pose_armature(context))
         func(context, C.require_pose_armature(context))
+        colours.paint(context.active_object)
     except C.UserError as e:
         op.report({'ERROR'}, str(e))
         return {'CANCELLED'}
