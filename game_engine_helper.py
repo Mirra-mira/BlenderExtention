@@ -1,13 +1,13 @@
 bl_info = {
-    "name": "Game Engine Material Combiner",
+    "name": "Game Engine Helper",
     "author": "Assistant",
-    "version": (1, 4, 0),
-    "blender": (4, 0, 0),
-    "location": "View3D > Sidebar (N) > GE Combiner",
+    "version": (2, 1, 1),
+    "blender": (4, 2, 0),
+    "location": "View3D > Sidebar (N) > GE Helper",
     "description": (
-        "Gộp các material Image/Ucupaint baked -> Principled BSDF -> Output "
-        "của object đang chọn thành 1 atlas Power of 2 (Base Color, Alpha, "
-        "Metallic, Roughness, Normal) cho Unity/game engine"
+        "Chuẩn bị scene cho Unity/game engine: gộp material Image/Ucupaint baked thành "
+        "atlas Power of 2, mark 2 mặt, kiểm tra texture lặp, gán mat cho obj thiếu mat, "
+        "phân loại Static / Dynamic / Prefab, apply modifier nhân vật giữ shape key và xuất FBX"
     ),
     "category": "Material",
 }
@@ -29,6 +29,14 @@ bl_info = {
 # 3. Xếp ô vào atlas Power of 2 nhỏ nhất vừa đủ, ghép pixel bằng numpy (không cần Pillow).
 # 4. Lưu PNG theo tên người dùng chọn (trùng thì ghi đè), tạo material cùng tên,
 #    chuyển UV vào vùng ô tương ứng, gộp các slot dùng material atlas thành 1 slot.
+# 5. (Nút riêng) Đổi thư mục của mọi Collection Exporter FBX trong file sang thư mục xuất,
+#    để trống thì dùng thư mục atlas. Chỉ đổi đường dẫn, không tự xuất.
+# 6. Phân loại Static / Dynamic / Prefab (obj["geh_role"]) + chuyển vào collection cùng tên,
+#    rồi xuất FBX: Static 1 file, Dynamic 1 file, mỗi Prefab 1 file (origin giữa đáy).
+# 7. Nhân vật: quét modifier đang bật trên các object đang chọn (lấy body làm chuẩn), chọn
+#    Giữ / Bỏ từng modifier, rồi apply những cái được giữ mà vẫn còn shape key.
+# Tên file cũ (tới 2.1.0) là game_engine_material_combiner.py. idname và property vẫn là gemc.* / geh_*
+# để file .blend cũ không mất thiết lập.
 # =============================================================================
 
 import os
@@ -522,7 +530,10 @@ def _write_png(name, path, rgba, non_color):
         if img.packed_file:
             img.unpack(method='REMOVE')  # bỏ bản pack cũ, từ giờ dùng file trên đĩa
         if tuple(img.size) != (width, height):
-            img.scale(width, height)
+            # Atlas đổi kích thước, hoặc PNG cũ đã bị xóa (size = 0): tạo lại vùng nhớ trống
+            # đúng cỡ mới. Không dùng img.scale() vì mảng pixels vẫn giữ cỡ cũ -> ghi bị lỗi.
+            img.source = 'GENERATED'
+            img.generated_width, img.generated_height = width, height
 
     img.colorspace_settings.name = 'Non-Color' if non_color else 'sRGB'
     img.pixels.foreach_set(np.ascontiguousarray(rgba, dtype=np.float32).ravel())
@@ -635,12 +646,13 @@ class GEMC_OT_combine(bpy.types.Operator):
     )
     bl_options = {'REGISTER', 'UNDO'}
 
-    # Hộp thoại Save As: có ô tên file; Blender tự nhớ thư mục + tên của lần trước.
+    # Hộp thoại Save As: có ô tên file; Blender tự nhớ tên của lần trước.
+    # Thư mục mở sẵn và tên lần đầu được đặt trong invoke().
     directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN'})
     filename: StringProperty(
         name="File Name",
         description="Tên file atlas (trùng tên sẽ bị ghi đè)",
-        default="Atlas.png",
+        subtype='FILE_NAME',
     )
     # Ô tên chuyển đỏ khi file đã tồn tại (cảnh báo sẽ ghi đè).
     check_existing: BoolProperty(default=True, options={'HIDDEN'})
@@ -660,6 +672,11 @@ class GEMC_OT_combine(bpy.types.Operator):
         if update_tiled(context.scene, objects).issuperset(valid):
             self.report({'ERROR'}, "Mọi material hợp lệ đều có texture lặp, không có gì để gộp (xem danh sách trên panel)")
             return {'CANCELLED'}
+        self.directory = start_directory(atlas_directory(context.scene)) or self.directory
+        # Đã đặt thư mục thì Blender không tự điền tên nữa -> ô tên trống, bấm Combine sẽ báo lỗi.
+        # Giữ tên lần trước; lần đầu lấy tên file .blend (vd "Guild Atlas.png").
+        blend_name = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0]
+        self.filename = self.filename or (blend_name or "Atlas") + ".png"
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -670,8 +687,11 @@ class GEMC_OT_combine(bpy.types.Operator):
 
         base_name = os.path.splitext(bpy.path.basename(self.filename))[0].strip()
         directory = bpy.path.abspath(self.directory)
-        if not base_name or not os.path.isdir(directory):
-            self.report({'ERROR'}, "Tên file hoặc thư mục không hợp lệ")
+        if not base_name:
+            self.report({'ERROR'}, "Chưa nhập tên file atlas")
+            return {'CANCELLED'}
+        if not os.path.isdir(directory):
+            self.report({'ERROR'}, "Thư mục lưu atlas không tồn tại: {}".format(directory))
             return {'CANCELLED'}
 
         # Sửa UV / material index phải ở Object Mode, nếu không Edit Mode sẽ ghi đè lại.
@@ -806,6 +826,8 @@ class GEMC_OT_combine(bpy.types.Operator):
             done_meshes.add(obj.data.name)
             out_of_range += _remap_mesh(obj, transforms, atlas_mat)
 
+        scene.gemc_atlas_dir = directory  # thư mục xuất FBX mặc định
+
         # 7. Báo cáo.
         if out_of_range:
             warnings.append("{} UV nằm ngoài 0..1 -> sẽ lấn sang ô khác trong atlas".format(out_of_range))
@@ -915,11 +937,9 @@ class GEMC_OT_select_tiled(bpy.types.Operator):
 
     material_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
-    @classmethod
-    def poll(cls, context):
-        return context.mode == 'OBJECT'
-
     def execute(self, context):
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')  # chọn object phải ở Object Mode
         item = context.scene.gemc_tiled.get(self.material_name)
         names = item.objects.split("\n") if item else []
         found = [context.view_layer.objects.get(n) for n in names]
@@ -1142,18 +1162,790 @@ class GEMC_UL_missing(bpy.types.UIList):
                         emboss=False).object_name = item.name
 
 
+# ---------- Đổi thư mục xuất FBX ----------
+
+def fbx_exporters():
+    """[(collection, exporter)] của mọi Collection Exporter FBX trong file (bỏ collection link từ file khác)."""
+    return [
+        (coll, exp)
+        for coll in bpy.data.collections if coll.library is None
+        for exp in coll.exporters
+        if exp.export_properties and "fbx" in exp.export_properties.bl_rna.identifier.lower()
+    ]
+
+
+def atlas_directory(scene):
+    """Thư mục lưu atlas: lần Combine gần nhất, hoặc đọc từ ảnh của material atlas có sẵn. Không có -> ''."""
+    if scene.gemc_atlas_dir:
+        return scene.gemc_atlas_dir
+    # File đã Combine bằng bản addon cũ (chưa ghi lại thư mục).
+    for mat in bpy.data.materials:
+        if mat.get(ATLAS_PROP) and mat.node_tree:
+            for node in mat.node_tree.nodes:
+                if node.type == 'TEX_IMAGE' and node.image and node.image.filepath:
+                    return os.path.dirname(bpy.path.abspath(node.image.filepath))
+    return ""
+
+
+def export_directory(scene):
+    """Thư mục xuất FBX: ô trên panel, để trống thì dùng thư mục atlas."""
+    folder = bpy.path.abspath(scene.gemc_export_dir) or atlas_directory(scene)
+    return os.path.normpath(folder) if folder else ""
+
+
+def start_directory(folder):
+    """Nơi mở sẵn hộp thoại chọn file: `folder` nếu có thật, không thì thư mục chứa file .blend.
+
+    File .blend chưa lưu -> '' (để Blender tự quyết định).
+    """
+    if not os.path.isdir(folder):
+        folder = os.path.dirname(bpy.data.filepath)
+    return os.path.join(folder, "") if folder else ""
+
+
+class GEMC_OT_pick_export_dir(bpy.types.Operator):
+    # Thay cho nút thư mục có sẵn của Blender, vì nút đó không cho đặt nơi mở ban đầu.
+    bl_idname = "gemc.pick_export_dir"
+    bl_label = "Chọn thư mục xuất"
+    bl_description = "Chọn thư mục ghi file FBX (mở sẵn tại thư mục đã chọn, hoặc thư mục chứa file .blend)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN'})
+    filter_folder: BoolProperty(default=True, options={'HIDDEN'})  # chỉ hiện thư mục
+
+    def invoke(self, context, event):
+        current = bpy.path.abspath(context.scene.gemc_export_dir)
+        self.directory = start_directory(current) or self.directory
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        context.scene.gemc_export_dir = self.directory
+        return {'FINISHED'}
+
+
+class GEMC_OT_set_export_dir(bpy.types.Operator):
+    bl_idname = "gemc.set_export_dir"
+    bl_label = "Đổi thư mục xuất"
+    bl_description = (
+        "Đổi thư mục của mọi Collection Exporter FBX trong file này. "
+        "Giữ nguyên tên file và các thiết lập khác, không tự xuất"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        folder = export_directory(context.scene)
+        if not folder:
+            self.report({'ERROR'}, "Chưa chọn thư mục xuất và file này chưa Combine (không có thư mục atlas)")
+            return {'CANCELLED'}
+        if not os.path.isdir(folder):
+            self.report({'ERROR'}, "Thư mục không tồn tại: {}".format(folder))
+            return {'CANCELLED'}
+
+        # Exporter chưa đặt tên file -> lấy tên collection.
+        targets = [
+            (exp, bpy.path.basename(exp.filepath) or bpy.path.clean_name(coll.name) + ".fbx")
+            for coll, exp in fbx_exporters()
+        ]
+        if not targets:
+            self.report({'ERROR'}, "File này không có Collection Exporter FBX nào")
+            return {'CANCELLED'}
+        names = [name.lower() for _, name in targets]
+        if len(set(names)) < len(names):
+            # Trước đó nằm khác thư mục; dồn về 1 chỗ thì file này sẽ đè lên file kia.
+            self.report({'ERROR'}, "Có 2 bộ xuất trùng tên file, hãy đổi tên trước để không ghi đè nhau")
+            return {'CANCELLED'}
+
+        for exp, name in targets:
+            exp.filepath = os.path.join(folder, name)
+        self.report({'INFO'}, "Đã đổi {} bộ xuất FBX sang {}".format(len(targets), folder))
+        return {'FINISHED'}
+
+
+# ---------- Phân loại Static / Dynamic / Prefab ----------
+# Vai trò lưu ở custom property obj["geh_role"] = 'STATIC' | 'DYNAMIC' | 'PREFAB' (chỉ 1 vai trò).
+# Object con chưa có vai trò riêng thì theo vai trò của cha gần nhất (vd poster gắn trên cánh tủ).
+# Khi mark: object (và con chưa có vai trò riêng) được chuyển vào collection mang tên vai trò.
+#   - Đã nằm trong collection đó hoặc 1 collection con của nó -> để yên (giữ cách chia nhỏ sẵn có).
+#   - Collection cũ được ghi vào obj["geh_prev_collections"] để "Bỏ phân loại" trả về chỗ cũ.
+
+ROLE_PROP = "geh_role"
+PREV_COLL_PROP = "geh_prev_collections"
+ROLES = (
+    # (vai trò, nhãn, icon, tên scene property chứa tên collection, tên mặc định)
+    ('STATIC', "Static", 'MESH_CUBE', "geh_static_collection", "Static"),
+    ('DYNAMIC', "Dynamic", 'PHYSICS', "geh_dynamic_collection", "Dynamic"),
+    ('PREFAB', "Prefab", 'PACKAGE', "geh_prefab_collection", "Prefab"),
+)
+ROLE_INFO = {r[0]: r for r in ROLES}
+PREFAB_FOLDER = "Prefab"
+
+# Giống preset "Unity_Env" của export_player_room.py
+FBX_SETTINGS = dict(
+    use_selection=False,
+    use_visible=False,
+    global_scale=1.0,
+    apply_unit_scale=True,
+    apply_scale_options='FBX_SCALE_UNITS',
+    use_space_transform=True,
+    object_types={'MESH', 'EMPTY'},
+    use_mesh_modifiers=True,
+    use_mesh_modifiers_render=True,
+    mesh_smooth_type='FACE',
+    bake_anim=False,
+    axis_forward='-Z',
+    axis_up='Y',
+)
+TEMP_COLLECTION = "__geh_export_tmp"
+
+
+def effective_role(obj):
+    """Vai trò của object: của chính nó, không có thì của cha gần nhất. None = chưa phân loại."""
+    while obj is not None:
+        role = obj.get(ROLE_PROP)
+        if role in ROLE_INFO:
+            return role
+        obj = obj.parent
+    return None
+
+
+def role_collection_name(scene, role):
+    return getattr(scene, ROLE_INFO[role][3]).strip() or ROLE_INFO[role][4]
+
+
+def get_role_collection(scene, role, create=True):
+    """Collection của vai trò; chưa có thì tạo dưới Scene Collection (create=True)."""
+    name = role_collection_name(scene, role)
+    coll = bpy.data.collections.get(name)
+    if coll is not None and coll.library is not None:
+        coll = None  # collection link từ file khác: không sửa được
+    if coll is None:
+        if not create:
+            return None
+        coll = bpy.data.collections.new(name)
+    if create and coll not in scene.collection.children_recursive:
+        scene.collection.children.link(coll)
+    return coll
+
+
+def _follow_children(obj):
+    """obj + các con/cháu chưa có vai trò riêng (chúng đi theo obj)."""
+    out = [obj]
+    for child in obj.children:
+        if child.get(ROLE_PROP) not in ROLE_INFO:
+            out.extend(_follow_children(child))
+    return out
+
+
+def _scene_tree(scene):
+    """Mọi collection thấy được trong Outliner của scene (Scene Collection + các collection con).
+
+    Collection nằm ngoài cây này, vd 'RigidBodyWorld' của mô phỏng vật lý, không phải chỗ
+    để sắp xếp object -> addon không bao giờ gỡ object ra khỏi chúng.
+    """
+    return {scene.collection} | set(scene.collection.children_recursive)
+
+
+def _move_to_collection(obj, target, scene):
+    """Chuyển obj vào `target`, giữ nguyên nếu đã nằm trong target hoặc collection con của nó.
+
+    Chỉ đụng tới collection trong cây của scene; RigidBodyWorld... được giữ nguyên.
+    """
+    tree = {target} | set(target.children_recursive)
+    scene_tree = _scene_tree(scene)
+    current = [c for c in obj.users_collection if c in scene_tree]
+    if PREV_COLL_PROP not in obj:
+        # Chỉ nhớ chỗ cũ ở lần mark đầu tiên (đổi Static -> Dynamic vẫn trả về chỗ ban đầu).
+        obj[PREV_COLL_PROP] = "\n".join(c.name for c in current if c.library is None)
+    if not any(c in tree for c in current):
+        target.objects.link(obj)
+    for coll in current:
+        if coll not in tree and coll.library is None:
+            coll.objects.unlink(obj)
+
+
+def _restore_collection(obj, scene):
+    """Trả obj về collection lúc trước khi mark. Không còn collection cũ nào -> để yên."""
+    names = obj.get(PREV_COLL_PROP, "")
+    if PREV_COLL_PROP in obj:
+        del obj[PREV_COLL_PROP]
+    prev = [bpy.data.collections.get(n) for n in names.split("\n") if n]
+    # Bản 2.0.0 lỡ ghi cả 'RigidBodyWorld' vào chỗ cũ -> chỉ lấy collection trong cây scene.
+    scene_tree = _scene_tree(scene)
+    prev = [c for c in prev if c is not None and c.library is None and c in scene_tree]
+    if not prev and names and scene.collection.name in names.split("\n"):
+        prev = [scene.collection]  # trước đó nằm thẳng trong Scene Collection
+    if not prev:
+        return False
+    for coll in prev:
+        if obj.name not in coll.objects:
+            coll.objects.link(obj)
+    role_colls = {get_role_collection(scene, r, create=False) for r in ROLE_INFO} - {None}
+    for coll in list(obj.users_collection):
+        if coll in role_colls or any(coll in rc.children_recursive for rc in role_colls):
+            if coll not in prev:
+                coll.objects.unlink(obj)
+    return True
+
+
+class GEMC_OT_mark_role(bpy.types.Operator):
+    bl_idname = "gemc.mark_role"
+    bl_label = "Phân loại"
+    bl_description = (
+        "Đánh dấu các object đang chọn là Static / Dynamic / Prefab và chuyển vào collection cùng tên. "
+        "Object con chưa có phân loại riêng đi theo cha. Bỏ phân loại = trả về collection cũ"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    role: EnumProperty(
+        items=[(r[0], r[1], "") for r in ROLES] + [('NONE', "Bỏ phân loại", "")],
+        options={'HIDDEN'},
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and bool(context.selected_objects)
+
+    def execute(self, context):
+        scene = context.scene
+        selected = [o for o in context.selected_objects if o.library is None]
+        if self.role == 'NONE':
+            restored = 0
+            for obj in selected:
+                if ROLE_PROP in obj:
+                    del obj[ROLE_PROP]
+                for o in _follow_children(obj):
+                    if PREV_COLL_PROP in o:
+                        restored += _restore_collection(o, scene)
+            self.report({'INFO'}, "Bỏ phân loại {} object, trả về collection cũ {} object".format(
+                len(selected), restored))
+            return {'FINISHED'}
+
+        target = get_role_collection(scene, self.role)
+        moved = set()
+        for obj in selected:
+            obj[ROLE_PROP] = self.role
+        for obj in selected:
+            for o in _follow_children(obj):
+                if o.name not in moved:
+                    moved.add(o.name)
+                    _move_to_collection(o, target, scene)
+        self.report({'INFO'}, "Mark {} {} object (+{} object con) -> collection '{}'".format(
+            ROLE_INFO[self.role][1], len(selected), len(moved) - len(selected), target.name))
+        return {'FINISHED'}
+
+
+class GEMC_OT_select_role(bpy.types.Operator):
+    bl_idname = "gemc.select_role"
+    bl_label = "Chọn"
+    bl_description = "Chọn mọi object thuộc phân loại này (tính cả object con đi theo cha, bỏ qua object đang ẩn)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    role: EnumProperty(items=[(r[0], r[1], "") for r in ROLES], options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        found = [o for o in context.view_layer.objects if effective_role(o) == self.role]
+        visible = [o for o in found if o.visible_get()]
+        if not visible:
+            self.report({'WARNING'}, "Không có object {} nào đang hiện".format(ROLE_INFO[self.role][1]))
+            return {'CANCELLED'}
+        for obj in context.view_layer.objects:
+            obj.select_set(obj in visible)
+        context.view_layer.objects.active = visible[0]
+        self.report({'INFO'}, "Đã chọn {} object ({} đang ẩn)".format(len(visible), len(found) - len(visible)))
+        return {'FINISHED'}
+
+
+# ---------- Xuất FBX theo phân loại ----------
+
+class _ExportState:
+    """Tạm hiện object đang ẩn (object ẩn có thể không được tính modifier), xong thì trả lại."""
+
+    def __init__(self, objects):
+        self.objects = objects
+        self.hidden = []
+
+    def __enter__(self):
+        for ob in self.objects:
+            if ob.hide_get() or ob.hide_viewport:
+                self.hidden.append((ob, ob.hide_get(), ob.hide_viewport))
+                ob.hide_viewport = False
+                ob.hide_set(False)
+        bpy.context.view_layer.update()
+        return self
+
+    def __exit__(self, *exc):
+        for ob, eye, viewport in self.hidden:
+            ob.hide_set(eye)
+            ob.hide_viewport = viewport
+
+
+def _export_fbx(objects, filepath, bake_space_transform=False, embed_textures=True):
+    """Xuất đúng danh sách object qua 1 collection tạm (không đụng tới selection)."""
+    scene = bpy.context.scene
+    tmp = bpy.data.collections.new(TEMP_COLLECTION)
+    scene.collection.children.link(tmp)
+    try:
+        for ob in objects:
+            tmp.objects.link(ob)
+        bpy.context.view_layer.update()
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        bpy.ops.export_scene.fbx(
+            filepath=filepath,
+            collection=tmp.name,
+            bake_space_transform=bake_space_transform,
+            path_mode='COPY' if embed_textures else 'STRIP',
+            embed_textures=embed_textures,
+            **FBX_SETTINGS,
+        )
+    finally:
+        bpy.data.collections.remove(tmp)
+
+
+def _hierarchy(root):
+    """root + mọi con cháu cùng thuộc Prefab này (con có phân loại riêng khác thì bỏ ra)."""
+    out = [root]
+    for child in root.children:
+        if effective_role(child) == 'PREFAB' and child.get(ROLE_PROP) != 'PREFAB':
+            out.extend(_hierarchy(child))
+    return out
+
+
+def _export_prefab(root, filepath):
+    """Xuất 1 Prefab (root + con) ở gốc tọa độ, origin ở giữa đáy, qua bản sao tạm.
+
+    Object gốc không bị dời: chỉ bản sao được đặt lại vị trí rồi xóa sau khi xuất.
+    - Root: xoay/scale được áp vào mesh -> trong Unity rotation (0,0,0), scale 1.
+    - Con: giữ pivot và vị trí tương đối với root (vd cánh cửa vẫn xoay quanh bản lề).
+    """
+    from mathutils import Matrix, Vector
+
+    members = [o for o in _hierarchy(root) if o.type in {'MESH', 'EMPTY'}]
+    with _ExportState(members):
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        meshes = {}
+        for ob in members:
+            if ob.type == 'MESH':
+                meshes[ob] = bpy.data.meshes.new_from_object(ob.evaluated_get(depsgraph))
+
+        # Giữa đáy của cả cụm, tính trong tọa độ world.
+        points = [ob.matrix_world @ v.co for ob, m in meshes.items() for v in m.vertices]
+        if not points:
+            points = [root.matrix_world.translation]
+        lo = Vector((min(p.x for p in points), min(p.y for p in points), min(p.z for p in points)))
+        hi = Vector((max(p.x for p in points), max(p.y for p in points), max(p.z for p in points)))
+        offset = Matrix.Translation(-Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z)))
+
+        names = {ob: ob.name for ob in members}
+        copies = {}
+        try:
+            # FBX lấy tên từ object -> bản sao mượn tên món gốc trong lúc xuất.
+            for ob in members:
+                ob.name = "__geh_export_" + names[ob]
+            for ob in members:
+                copy = bpy.data.objects.new(names[ob], meshes.get(ob))
+                if ob is root:
+                    if ob in meshes:
+                        meshes[ob].transform(offset @ ob.matrix_world)  # áp hết vào mesh
+                    copy.matrix_world = Matrix.Identity(4)
+                else:
+                    copy.matrix_world = offset @ ob.matrix_world
+                copies[ob] = copy
+            for ob, copy in copies.items():
+                parent = ob.parent
+                while parent is not None and parent not in copies:
+                    parent = parent.parent
+                if ob is not root and parent is not None:
+                    world = copy.matrix_world.copy()
+                    copy.parent = copies[parent]
+                    copy.matrix_world = world
+            # Không nhúng texture: dùng chung material/atlas với phòng, file nhẹ hơn nhiều.
+            _export_fbx(list(copies.values()), filepath, bake_space_transform=True, embed_textures=False)
+        finally:
+            for copy in copies.values():
+                bpy.data.objects.remove(copy)
+            for mesh in meshes.values():
+                bpy.data.meshes.remove(mesh)
+            for ob, name in names.items():
+                ob.name = name
+
+
+def role_objects(scene):
+    """Object đã phân loại trong scene, chia theo vai trò. Prefab chỉ lấy root (không tính con)."""
+    groups = {role: [] for role in ROLE_INFO}
+    for ob in scene.objects:
+        role = effective_role(ob)
+        if role is None or ob.library is not None:
+            continue
+        if role == 'PREFAB':
+            if ob.get(ROLE_PROP) == 'PREFAB' and effective_role(ob.parent) != 'PREFAB':
+                groups[role].append(ob)
+        elif ob.type == 'MESH':
+            groups[role].append(ob)
+    return groups
+
+
+def export_base_name(scene):
+    name = scene.geh_export_name.strip()
+    return name or os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "Scene"
+
+
+class GEMC_OT_export_roles(bpy.types.Operator):
+    bl_idname = "gemc.export_roles"
+    bl_label = "Xuất FBX theo phân loại"
+    bl_description = (
+        "Static -> '<tên> Static.fbx', Dynamic -> '<tên> Dynamic.fbx', mỗi Prefab (kèm object con) "
+        "-> Prefab/<tên món>.fbx với origin ở giữa đáy. Ghi đè file cũ, không sửa object trong scene"
+    )
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        scene = context.scene
+        folder = export_directory(scene)
+        if not folder:
+            self.report({'ERROR'}, "Chưa chọn thư mục xuất (và file chưa Combine nên không có thư mục atlas)")
+            return {'CANCELLED'}
+        if not os.path.isdir(folder):
+            self.report({'ERROR'}, "Thư mục không tồn tại: {}".format(folder))
+            return {'CANCELLED'}
+
+        groups = role_objects(scene)
+        if not any(groups.values()):
+            self.report({'ERROR'}, "Chưa có object nào được phân loại Static / Dynamic / Prefab")
+            return {'CANCELLED'}
+
+        base = export_base_name(scene)
+        written = []
+        for role in ('STATIC', 'DYNAMIC'):
+            objs = groups[role]
+            if objs:
+                path = os.path.join(folder, "{} {}.fbx".format(base, ROLE_INFO[role][1]))
+                with _ExportState(objs):
+                    _export_fbx(objs, path)
+                written.append(os.path.basename(path))
+
+        # Giữ dấu cách trong tên (vd "Folded Shirt.fbx"), chỉ thay ký tự Windows không cho dùng.
+        names = ["".join("_" if ch in '<>:"/\\|?*' else ch for ch in ob.name.strip()) for ob in groups['PREFAB']]
+        if len({n.lower() for n in names}) < len(names):
+            self.report({'WARNING'}, "Có Prefab trùng tên file, file sau sẽ đè file trước")
+        for ob, name in zip(groups['PREFAB'], names):
+            _export_prefab(ob, os.path.join(folder, PREFAB_FOLDER, name + ".fbx"))
+
+        materials = {s.material for role in ROLE_INFO for ob in groups[role]
+                     for s in ob.material_slots if s.material}
+        msg = "Xuất vào {}: Static {} obj, Dynamic {} obj, Prefab {} file".format(
+            folder, len(groups['STATIC']), len(groups['DYNAMIC']), len(groups['PREFAB']))
+        if materials and not any(m.get(ATLAS_PROP) for m in materials):
+            # File gốc còn material Ucupaint riêng lẻ; bản cho Unity nên dùng material đã gộp atlas.
+            self.report({'WARNING'}, msg + " | Chưa có material atlas nào (chưa Combine?)")
+        else:
+            self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+# ---------- Nhân vật: apply modifier mà vẫn giữ shape key ----------
+# Blender không cho apply modifier trên mesh có shape key. Cách làm ở đây:
+#   1. Tạo bản sao tạm không có shape key, chỉ còn các modifier cần apply.
+#   2. Đưa tọa độ của từng shape key vào bản sao, cho modifier tính, lấy tọa độ kết quả.
+#   3. Dựng lại shape key trên mesh mới từ các tọa độ đó.
+# Modifier Armature được giữ thì vẫn là modifier (không apply), vì apply sẽ mất liên kết với rig.
+# Subdivision dùng cấp của viewport (cấp đang thấy trên màn hình), không phải cấp render.
+
+CHAR_BACKUP_COLLECTION = "Nhân vật gốc"
+CHAR_BACKUP_SUFFIX = "_goc"
+
+
+def enabled_modifiers(obj):
+    """Modifier đang bật ở viewport hoặc render (vd Solidify viền thường chỉ bật render)."""
+    return [m for m in obj.modifiers if m.show_viewport or m.show_render]
+
+
+def character_meshes(context):
+    return [o for o in selected_mesh_objects(context) if o.library is None and enabled_modifiers(o)]
+
+
+def find_body(scene, objects):
+    """Object làm chuẩn: ô Body nếu đang được chọn; không thì tên có 'body', nhiều modifier nhất."""
+    if scene.geh_char_body in objects:
+        return scene.geh_char_body
+    named = [o for o in objects if "body" in o.name.lower()]
+    return max(named or objects, key=lambda o: len(enabled_modifiers(o)))
+
+
+class GEMC_CharModifier(bpy.types.PropertyGroup):
+    # name (có sẵn) = tên modifier. Modifier cùng tên + cùng loại trên các object dùng chung 1 lựa chọn.
+    mod_type: StringProperty()
+    info: StringProperty()
+    on_body: BoolProperty()
+    choice: EnumProperty(
+        name="Lựa chọn",
+        items=(
+            ('KEEP', "Giữ", "Apply vào mesh, vẫn còn shape key (riêng Armature được giữ nguyên để rig chạy)"),
+            ('DROP', "Bỏ", "Xóa modifier, không apply"),
+        ),
+        default='KEEP',
+    )
+
+
+class GEMC_OT_scan_modifiers(bpy.types.Operator):
+    bl_idname = "gemc.scan_modifiers"
+    bl_label = "Quét modifier"
+    bl_description = (
+        "Liệt kê modifier đang bật (viewport hoặc render) trên các object đang chọn, "
+        "modifier của body đứng trước"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(selected_mesh_objects(context))
+
+    def execute(self, context):
+        scene = context.scene
+        objects = character_meshes(context)
+        if not objects:
+            self.report({'WARNING'}, "Các object đang chọn không có modifier nào đang bật")
+            return {'CANCELLED'}
+        body = find_body(scene, objects)
+        scene.geh_char_body = body
+
+        # Quét lại thì vẫn nhớ lựa chọn cũ. Solidify (viền) mặc định Bỏ.
+        old = {(i.mod_type, i.name): i.choice for i in scene.geh_char_modifiers}
+        found = {}
+        for obj in [body] + [o for o in objects if o != body]:
+            for mod in enabled_modifiers(obj):
+                found.setdefault((mod.type, mod.name), (obj, mod))
+        scene.geh_char_modifiers.clear()
+        for key, (obj, mod) in found.items():
+            item = scene.geh_char_modifiers.add()
+            item.mod_type, item.name = key
+            item.on_body = obj == body
+            item.choice = old.get(key, 'DROP' if mod.type == 'SOLIDIFY' else 'KEEP')
+            if mod.type == 'SUBSURF':
+                item.info = "cấp {}".format(mod.levels)
+            elif not mod.show_viewport:
+                item.info = "chỉ bật render"
+        self.report({'INFO'}, "Chuẩn: {}. {} modifier trên {} object".format(
+            body.name, len(found), len(objects)))
+        return {'FINISHED'}
+
+
+def _evaluate_shapes(context, obj, applied):
+    """Tính mesh sau modifier. Trả về (mesh mới, [tọa độ từng shape key]); không sửa obj."""
+    src = obj.data
+    keys = src.shape_keys.key_blocks if src.shape_keys else []
+    tmp = obj.copy()
+    tmp.data = src.copy()
+    result = None
+    try:
+        tmp.animation_data_clear()
+        tmp.shape_key_clear()
+        for mod in list(tmp.modifiers):
+            if mod.name in applied:
+                mod.show_viewport = True
+            else:
+                tmp.modifiers.remove(mod)
+        context.scene.collection.objects.link(tmp)
+        tmp.hide_viewport = False
+
+        def evaluate(key):
+            if key is not None:
+                co = np.empty(len(src.vertices) * 3, dtype=np.float32)
+                key.data.foreach_get("co", co)
+                tmp.data.vertices.foreach_set("co", co)
+                tmp.data.update()
+            depsgraph = context.evaluated_depsgraph_get()
+            return bpy.data.meshes.new_from_object(
+                tmp.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+
+        result = evaluate(src.shape_keys.reference_key if keys else None)
+        shapes = []
+        for key in keys:
+            mesh = evaluate(key)
+            same = len(mesh.vertices) == len(result.vertices)
+            co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+            mesh.vertices.foreach_get("co", co)
+            bpy.data.meshes.remove(mesh)
+            if not same:
+                raise ValueError("{}: shape key '{}' làm số đỉnh thay đổi sau modifier "
+                                 "(thường do Mirror Merge, Weld hoặc Decimate)".format(obj.name, key.name))
+            shapes.append(co)
+        return result, shapes
+    except Exception:
+        if result is not None:
+            bpy.data.meshes.remove(result)
+        raise
+    finally:
+        tmp_mesh = tmp.data
+        bpy.data.objects.remove(tmp)
+        bpy.data.meshes.remove(tmp_mesh)
+
+
+def _rebuild_shape_keys(obj, old, shapes):
+    """Dựng lại shape key trên mesh mới của obj: tên, thứ tự, giá trị, action và driver."""
+    for key, co in zip(old.key_blocks, shapes):
+        obj.shape_key_add(name=key.name, from_mix=False).data.foreach_set("co", co)
+    new = obj.data.shape_keys
+    for key, src in zip(new.key_blocks, old.key_blocks):
+        key.slider_min, key.slider_max = src.slider_min, src.slider_max
+        key.value = src.value
+        key.mute = src.mute
+        key.vertex_group = src.vertex_group
+        key.interpolation = src.interpolation
+        key.relative_key = new.key_blocks[src.relative_key.name]
+    new.use_relative = old.use_relative
+    name, old.name = old.name, old.name + CHAR_BACKUP_SUFFIX
+    new.name = name
+    anim = old.animation_data
+    if anim is not None:
+        target = new.animation_data_create()
+        target.action = anim.action
+        if anim.action is not None and anim.action_slot is not None:
+            target.action_slot = anim.action_slot
+        for driver in anim.drivers:
+            target.drivers.from_existing(src_driver=driver)
+
+
+def _backup_collection(scene):
+    coll = bpy.data.collections.get(CHAR_BACKUP_COLLECTION)
+    if coll is None:
+        coll = bpy.data.collections.new(CHAR_BACKUP_COLLECTION)
+    if coll not in scene.collection.children_recursive:
+        scene.collection.children.link(coll)
+    coll.hide_viewport = coll.hide_render = True
+    return coll
+
+
+class GEMC_OT_apply_modifiers(bpy.types.Operator):
+    bl_idname = "gemc.apply_modifiers"
+    bl_label = "Apply, giữ shape key"
+    bl_description = (
+        "Trên các object đang chọn: apply modifier chọn Giữ (vẫn còn shape key), xóa modifier chọn Bỏ. "
+        "Armature chọn Giữ vẫn là modifier để rig chạy"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.mode == 'OBJECT' and bool(context.scene.geh_char_modifiers)
+                and bool(selected_mesh_objects(context)))
+
+    def execute(self, context):
+        scene = context.scene
+        choices = {(i.mod_type, i.name): i.choice for i in scene.geh_char_modifiers}
+        objects = character_meshes(context)
+        if not objects:
+            self.report({'WARNING'}, "Các object đang chọn không có modifier nào đang bật")
+            return {'CANCELLED'}
+        for obj in objects:
+            for mod in enabled_modifiers(obj):
+                if (mod.type, mod.name) not in choices:
+                    self.report({'ERROR'}, "{}: modifier '{}' chưa có trong danh sách, hãy Quét lại".format(
+                        obj.name, mod.name))
+                    return {'CANCELLED'}
+
+        # Tính hết trước rồi mới thay mesh: có lỗi giữa chừng thì chưa object nào bị sửa.
+        results = []
+        simplify = scene.render.use_simplify
+        scene.render.use_simplify = False  # Simplify làm giảm cấp Subdivision
+        context.window_manager.progress_begin(0, len(objects))
+        try:
+            for i, obj in enumerate(objects):
+                applied = {m.name for m in enabled_modifiers(obj)
+                           if m.type != 'ARMATURE' and choices[(m.type, m.name)] == 'KEEP'}
+                results.append((obj, applied, *_evaluate_shapes(context, obj, applied)))
+                context.window_manager.progress_update(i + 1)
+        except (ValueError, RuntimeError) as error:
+            for _, _, mesh, _ in results:
+                bpy.data.meshes.remove(mesh)
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        finally:
+            scene.render.use_simplify = simplify
+            context.window_manager.progress_end()
+
+        n_keys = 0
+        for obj, applied, mesh, shapes in results:
+            old = obj.data
+            if scene.geh_char_backup:
+                # Bản gốc giữ mesh cũ + đủ modifier, nằm trong collection ẩn.
+                backup = obj.copy()
+                backup.name = obj.name + CHAR_BACKUP_SUFFIX
+                # Gỡ khỏi rig (vẫn đứng nguyên chỗ, Armature vẫn trỏ tới rig) và bỏ phân loại,
+                # để mark / xuất FBX theo rig không kéo bản gốc theo.
+                backup.parent = None
+                backup.matrix_world = obj.matrix_world
+                for prop in (ROLE_PROP, PREV_COLL_PROP):
+                    if prop in backup:
+                        del backup[prop]
+                _backup_collection(scene).objects.link(backup)
+            name, old.name = old.name, old.name + CHAR_BACKUP_SUFFIX
+            obj.data = mesh
+            mesh.name = name
+            for mod in list(enabled_modifiers(obj)):
+                if mod.name in applied or choices[(mod.type, mod.name)] == 'DROP':
+                    obj.modifiers.remove(mod)
+            if shapes:
+                _rebuild_shape_keys(obj, old.shape_keys, shapes)
+                n_keys += len(shapes)
+            if old.users == 0:
+                bpy.data.meshes.remove(old)
+        self.report({'INFO'}, "Đã apply {} object, giữ {} shape key".format(len(results), n_keys))
+        return {'FINISHED'}
+
+
 # ---------- Panel ----------
 
+def _section(layout, idname, title, icon, default_closed=False):
+    """Mục gập được (Blender tự nhớ trạng thái mở/đóng). Trả về body, None nếu đang đóng."""
+    header, body = layout.panel(idname, default_closed=default_closed)
+    header.label(text=title, icon=icon)
+    return body
+
+
+# Tab GE Helper có 3 panel: Môi trường, Nhân vật, Export.
+
 class GEMC_PT_panel(bpy.types.Panel):
-    bl_label = "Game Engine Material Combiner"
+    bl_label = "Môi trường"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "GE Combiner"
+    bl_category = "GE Helper"
+    bl_order = 0
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
+        objects = selected_mesh_objects(context)
+        tiled_names = {
+            item.name for item in scene.gemc_tiled
+            if item.name in bpy.data.materials and not bpy.data.materials[item.name].gemc_force_atlas
+        }
 
+        body = _section(layout, "geh_atlas", "Gộp Atlas", 'IMAGE_DATA')
+        if body:
+            self.draw_atlas(body, scene, objects, tiled_names)
+        body = _section(layout, "geh_two_sided", "Mark 2 Mặt", 'MOD_SOLIDIFY')
+        if body:
+            self.draw_two_sided(body, objects)
+        body = _section(layout, "geh_tiled", "Texture lặp", 'TEXTURE')
+        if body:
+            self.draw_tiled(body, scene)
+        body = _section(layout, "geh_missing", "Gán mat cho các obj này", 'MATERIAL')
+        if body:
+            self.draw_missing(body, scene)
+        body = _section(layout, "geh_roles", "Phân loại Static / Dynamic / Prefab", 'OUTLINER_COLLECTION')
+        if body:
+            self.draw_roles(body, context)
+
+    def draw_atlas(self, layout, scene, objects, tiled_names):
         col = layout.column(align=True)
         col.prop(scene, "gemc_max_size")
         col.prop(scene, "gemc_padding")
@@ -1164,57 +1956,7 @@ class GEMC_PT_panel(bpy.types.Panel):
         row.scale_y = 1.5
         row.operator(GEMC_OT_combine.bl_idname, icon='IMAGE_DATA')
 
-        # Material có texture lặp: không gộp, trừ khi bật "Ép gộp".
-        # Đọc kết quả đã lưu (không xét UV ở đây vì panel vẽ lại liên tục, sẽ giật).
-        box = layout.box()
-        box.operator(GEMC_OT_check_tiled.bl_idname, icon='VIEWZOOM')
-        if scene.gemc_tiled_checked:
-            box.label(text="Texture lặp: {} mat".format(len(scene.gemc_tiled)))
-        tiled_names = set()  # material lặp và không ép gộp
-        for item in scene.gemc_tiled:
-            mat = bpy.data.materials.get(item.name)
-            if mat is None:
-                continue
-            if not mat.gemc_force_atlas:
-                tiled_names.add(mat.name)
-            names = item.objects.split("\n")
-            col = box.column(align=True)
-            row = col.row(align=True)
-            row.label(text=mat.name, icon='CHECKMARK' if mat.gemc_force_atlas else 'X')
-            row.prop(mat, "gemc_force_atlas", toggle=True)
-            # Bấm vào tên object để chọn các object gây lặp.
-            more = " +{} obj".format(len(names) - 1) if len(names) > 1 else ""
-            col.operator(GEMC_OT_select_tiled.bl_idname, text=names[0] + more,
-                         icon='RESTRICT_SELECT_OFF').material_name = item.name
-            col.label(text=item.reason)
-
-        # Tách atlas 1 mặt / 2 mặt (chạy sau Combine).
-        objects = selected_mesh_objects(context)
-        n_two = sum(1 for o in objects if o.get(TWO_SIDED_PROP))
-        col = layout.column(align=True)
-        row = col.row(align=True)
-        row.operator(GEMC_OT_mark_two_sided.bl_idname, text="Mark 2 Mặt").value = True
-        row.operator(GEMC_OT_mark_two_sided.bl_idname, text="Bỏ Mark").value = False
-        col.operator(GEMC_OT_split_two_sided.bl_idname, icon='MOD_SOLIDIFY')
-        col.label(text="Đánh dấu 2 mặt: {} / {} mesh".format(n_two, len(objects)))
-
-        # Tìm object chưa có mat và gán 1 mat thay thế.
-        box = layout.box()
-        box.label(text="Gán mat cho các obj này", icon='MATERIAL')
-        box.operator(GEMC_OT_check_missing.bl_idname, icon='VIEWZOOM')
-        if scene.gemc_missing_checked:
-            # Bấm vào tiêu đề để ẩn/hiện danh sách object thiếu mat.
-            box.prop(scene, "gemc_show_missing", text="Thiếu mat: {} obj".format(len(scene.gemc_missing)),
-                     icon='TRIA_DOWN' if scene.gemc_show_missing else 'TRIA_RIGHT', emboss=False)
-        if scene.gemc_missing and scene.gemc_show_missing:
-            box.template_list("GEMC_UL_missing", "", scene, "gemc_missing",
-                              scene, "gemc_missing_index", rows=3, maxrows=10)
-        if scene.gemc_missing:
-            box.operator(GEMC_OT_select_missing.bl_idname, icon='RESTRICT_SELECT_OFF')
-        box.prop(scene, "gemc_fill_material", text="Mat")
-        box.operator(GEMC_OT_assign_missing.bl_idname, icon='CHECKMARK')
-
-        # Xem trước material nào được gộp / bị bỏ qua (thay cho danh sách tick của add-on gốc).
+        # Xem trước material nào được gộp / bị bỏ qua.
         box = layout.box()
         # Bấm vào tiêu đề để ẩn/hiện danh sách; đang ẩn thì không cần phân tích material.
         show = scene.gemc_show_selected
@@ -1229,6 +1971,162 @@ class GEMC_PT_panel(bpy.types.Panel):
             else:
                 box.label(text="{} — {}".format(mat.name, reason), icon='X')
 
+    def draw_two_sided(self, layout, objects):
+        # Tách atlas 1 mặt / 2 mặt (chạy sau Combine). Độc lập với phân loại Static/Dynamic/Prefab.
+        n_two = sum(1 for o in objects if o.get(TWO_SIDED_PROP))
+        col = layout.column(align=True)
+        row = col.row(align=True)
+        row.operator(GEMC_OT_mark_two_sided.bl_idname, text="Mark 2 Mặt").value = True
+        row.operator(GEMC_OT_mark_two_sided.bl_idname, text="Bỏ Mark").value = False
+        col.operator(GEMC_OT_split_two_sided.bl_idname, icon='MOD_SOLIDIFY')
+        col.label(text="Đánh dấu 2 mặt: {} / {} mesh".format(n_two, len(objects)))
+
+    def draw_roles(self, layout, context):
+        scene = context.scene
+        col = layout.column(align=True)
+        row = col.row(align=True)
+        for role, label, icon, _, _ in ROLES:
+            row.operator(GEMC_OT_mark_role.bl_idname, text=label, icon=icon).role = role
+        col.operator(GEMC_OT_mark_role.bl_idname, text="Bỏ phân loại", icon='X').role = 'NONE'
+
+        counts = {role: 0 for role in ROLE_INFO}
+        for ob in scene.objects:
+            role = effective_role(ob)
+            if role:
+                counts[role] += 1
+        box = layout.box()
+        for role, label, icon, prop, _ in ROLES:
+            row = box.row(align=True)
+            row.label(text="{}: {} obj".format(label, counts[role]), icon=icon)
+            row.operator(GEMC_OT_select_role.bl_idname, text="Chọn", icon='RESTRICT_SELECT_OFF').role = role
+        active = context.active_object
+        if active is not None:
+            role = effective_role(active)
+            own = active.get(ROLE_PROP) in ROLE_INFO
+            box.label(text="{}: {}".format(active.name, (ROLE_INFO[role][1] + ("" if own else " (theo cha)"))
+                                           if role else "chưa phân loại"))
+
+        # Tên collection cho từng vai trò (đổi được, vd "Room Static" của file có sẵn).
+        sub = layout.column(align=True)
+        sub.label(text="Tên collection:")
+        for role, label, _, prop, _ in ROLES:
+            sub.prop(scene, prop, text=label)
+
+    def draw_tiled(self, layout, scene):
+        # Material có texture lặp: không gộp, trừ khi bật "Ép gộp".
+        # Đọc kết quả đã lưu (không xét UV ở đây vì panel vẽ lại liên tục, sẽ giật).
+        box = layout
+        box.operator(GEMC_OT_check_tiled.bl_idname, icon='VIEWZOOM')
+        if scene.gemc_tiled_checked:
+            # Bấm vào tiêu đề để ẩn/hiện danh sách material lặp.
+            box.prop(scene, "gemc_show_tiled", text="Texture lặp: {} mat".format(len(scene.gemc_tiled)),
+                     icon='TRIA_DOWN' if scene.gemc_show_tiled else 'TRIA_RIGHT', emboss=False)
+        for item in scene.gemc_tiled if scene.gemc_show_tiled else ():
+            mat = bpy.data.materials.get(item.name)
+            if mat is None:
+                continue
+            names = item.objects.split("\n")
+            col = box.column(align=True)
+            row = col.row(align=True)
+            row.label(text=mat.name, icon='CHECKMARK' if mat.gemc_force_atlas else 'X')
+            row.prop(mat, "gemc_force_atlas", toggle=True)
+            # Bấm vào tên object để chọn các object gây lặp.
+            more = " +{} obj".format(len(names) - 1) if len(names) > 1 else ""
+            col.operator(GEMC_OT_select_tiled.bl_idname, text=names[0] + more,
+                         icon='RESTRICT_SELECT_OFF').material_name = item.name
+            col.label(text=item.reason)
+
+    def draw_missing(self, layout, scene):
+        # Tìm object chưa có mat và gán 1 mat thay thế.
+        box = layout
+        box.operator(GEMC_OT_check_missing.bl_idname, icon='VIEWZOOM')
+        if scene.gemc_missing_checked:
+            # Bấm vào tiêu đề để ẩn/hiện danh sách object thiếu mat.
+            box.prop(scene, "gemc_show_missing", text="Thiếu mat: {} obj".format(len(scene.gemc_missing)),
+                     icon='TRIA_DOWN' if scene.gemc_show_missing else 'TRIA_RIGHT', emboss=False)
+        if scene.gemc_missing and scene.gemc_show_missing:
+            box.template_list("GEMC_UL_missing", "", scene, "gemc_missing",
+                              scene, "gemc_missing_index", rows=3, maxrows=10)
+        if scene.gemc_missing:
+            box.operator(GEMC_OT_select_missing.bl_idname, icon='RESTRICT_SELECT_OFF')
+        box.prop(scene, "gemc_fill_material", text="Mat")
+        box.operator(GEMC_OT_assign_missing.bl_idname, icon='CHECKMARK')
+
+
+class GEMC_PT_character(bpy.types.Panel):
+    bl_label = "Nhân vật"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GE Helper"
+    bl_order = 1
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        layout.prop(scene, "geh_char_body", text="Body")
+        layout.operator(GEMC_OT_scan_modifiers.bl_idname, icon='VIEWZOOM')
+        items = scene.geh_char_modifiers
+        if not items:
+            return
+        for on_body, title in ((True, "Modifier của body:"), (False, "Chỉ có trên object khác:")):
+            group = [i for i in items if i.on_body == on_body]
+            if not group:
+                continue
+            col = layout.box().column(align=True)
+            col.label(text=title)
+            for item in group:
+                split = col.split(factor=0.6)
+                info = "giữ cho rig" if item.mod_type == 'ARMATURE' and item.choice == 'KEEP' else item.info
+                split.label(text="{} ({})".format(item.name, info) if info else item.name)
+                split.row(align=True).prop(item, "choice", expand=True)
+        layout.prop(scene, "geh_char_backup")
+        row = layout.row()
+        row.scale_y = 1.3
+        row.operator(GEMC_OT_apply_modifiers.bl_idname, icon='CHECKMARK')
+
+
+class GEMC_PT_export(bpy.types.Panel):
+    bl_label = "Export"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "GE Helper"
+    bl_order = 2
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        # Thư mục xuất FBX: hiện nơi ghi của từng bộ xuất để không đè nhầm bản khác.
+        box = layout
+        row = box.row(align=True)
+        row.prop(scene, "gemc_export_dir", text="")
+        row.operator(GEMC_OT_pick_export_dir.bl_idname, text="", icon='FILE_FOLDER')
+        folder = export_directory(scene)
+        if not scene.gemc_export_dir:
+            box.label(text="Trống: dùng thư mục atlas" if folder else "Trống: chưa có thư mục atlas")
+        box.operator(GEMC_OT_set_export_dir.bl_idname, icon='CHECKMARK')
+        for coll, exp in fbx_exporters():
+            path = os.path.normpath(bpy.path.abspath(exp.filepath)) if exp.filepath else ""
+            current = os.path.dirname(path)
+            same = bool(folder) and os.path.normcase(current) == os.path.normcase(folder)
+            col = box.column(align=True)
+            # Dấu tick = đang trỏ đúng thư mục xuất ở trên.
+            col.label(text="{}: {}".format(coll.name, os.path.basename(path) or "chưa đặt"),
+                      icon='CHECKMARK' if same else 'ERROR')
+            # Panel hẹp nên chỉ hiện 3 cấp thư mục cuối.
+            parts = current.split(os.sep)
+            col.label(text=current if len(parts) <= 3 else os.sep.join(["..."] + parts[-3:]))
+
+        # Xuất theo phân loại Static / Dynamic / Prefab vào cùng thư mục ở trên.
+        box = layout.box()
+        box.prop(scene, "geh_export_name", text="Tên")
+        base = export_base_name(scene)
+        col = box.column(align=True)
+        col.label(text="{} Static.fbx / {} Dynamic.fbx".format(base, base))
+        col.label(text="{}/<tên món>.fbx (origin giữa đáy)".format(PREFAB_FOLDER))
+        row = box.row()
+        row.scale_y = 1.3
+        row.operator(GEMC_OT_export_roles.bl_idname, icon='EXPORT')
+
 
 # ---------- Register ----------
 
@@ -1238,6 +2136,8 @@ _classes = (
     GEMC_TiledItem,
     GEMC_OT_check_tiled,
     GEMC_OT_select_tiled,
+    GEMC_OT_pick_export_dir,
+    GEMC_OT_set_export_dir,
     GEMC_OT_mark_two_sided,
     GEMC_OT_split_two_sided,
     GEMC_MissingItem,
@@ -1245,7 +2145,15 @@ _classes = (
     GEMC_OT_select_missing,
     GEMC_OT_assign_missing,
     GEMC_UL_missing,
+    GEMC_OT_mark_role,
+    GEMC_OT_select_role,
+    GEMC_OT_export_roles,
+    GEMC_CharModifier,
+    GEMC_OT_scan_modifiers,
+    GEMC_OT_apply_modifiers,
     GEMC_PT_panel,
+    GEMC_PT_character,
+    GEMC_PT_export,
 )
 
 
@@ -1281,11 +2189,21 @@ def register():
     # Danh sách material có texture lặp (kết quả lần kiểm tra gần nhất).
     bpy.types.Scene.gemc_tiled = CollectionProperty(type=GEMC_TiledItem)
     bpy.types.Scene.gemc_tiled_checked = BoolProperty()
+    bpy.types.Scene.gemc_show_tiled = BoolProperty(
+        name="Ẩn/hiện danh sách",
+        description="Ẩn/hiện danh sách material có texture lặp",
+        default=False,
+    )
     # Lưu trên chính material nên kiểm tra lại không mất lựa chọn.
     bpy.types.Material.gemc_force_atlas = BoolProperty(
         name="Ép gộp",
         description="Vẫn gộp material này vào atlas dù texture lặp (phần UV ngoài 0..1 sẽ lấn sang ô khác)",
     )
+    bpy.types.Scene.gemc_export_dir = StringProperty(
+        name="Thư mục xuất",
+        description="Thư mục ghi file FBX. Để trống = dùng chung thư mục với atlas",
+    )
+    bpy.types.Scene.gemc_atlas_dir = StringProperty()  # Combine tự ghi, không hiện trên panel
     # Danh sách object thiếu mat + material dùng để gán.
     bpy.types.Scene.gemc_missing = CollectionProperty(type=GEMC_MissingItem)
     bpy.types.Scene.gemc_missing_index = IntProperty()
@@ -1295,10 +2213,46 @@ def register():
         description="Material sẽ gán cho các object chưa có mat",
         type=bpy.types.Material,
     )
+    # Tên collection của từng phân loại + tên gốc của file FBX khi xuất theo phân loại.
+    for role, label, _, prop, default in ROLES:
+        setattr(bpy.types.Scene, prop, StringProperty(
+            name=label,
+            description="Collection chứa object {} (chưa có thì tự tạo khi mark)".format(label),
+            default=default,
+        ))
+    bpy.types.Scene.geh_export_name = StringProperty(
+        name="Tên file",
+        description="Tên gốc của FBX: '<tên> Static.fbx', '<tên> Dynamic.fbx'. Để trống = tên file .blend",
+    )
+    # Nhân vật: danh sách modifier của lần quét gần nhất + lựa chọn Giữ / Bỏ.
+    bpy.types.Scene.geh_char_body = PointerProperty(
+        name="Body",
+        description=(
+            "Object lấy làm chuẩn khi quét modifier. Để trống = tự tìm trong các object đang chọn "
+            "(tên có 'body', nhiều modifier nhất)"
+        ),
+        type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == 'MESH',
+    )
+    bpy.types.Scene.geh_char_modifiers = CollectionProperty(type=GEMC_CharModifier)
+    bpy.types.Scene.geh_char_backup = BoolProperty(
+        name="Cất bản gốc",
+        description="Cất bản sao còn đủ modifier vào collection ẩn '{}'".format(CHAR_BACKUP_COLLECTION),
+        default=True,
+    )
 
 
 def unregister():
+    del bpy.types.Scene.geh_char_backup
+    del bpy.types.Scene.geh_char_modifiers
+    del bpy.types.Scene.geh_char_body
+    del bpy.types.Scene.geh_export_name
+    for prop in (r[3] for r in ROLES):
+        delattr(bpy.types.Scene, prop)
+    del bpy.types.Scene.gemc_atlas_dir
+    del bpy.types.Scene.gemc_export_dir
     del bpy.types.Material.gemc_force_atlas
+    del bpy.types.Scene.gemc_show_tiled
     del bpy.types.Scene.gemc_tiled_checked
     del bpy.types.Scene.gemc_tiled
     del bpy.types.Scene.gemc_fill_material
