@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Physics Bone Helper",
     "author": "chinhdatmola",
-    "version": (1, 29, 1),
+    "version": (1, 30, 0),
     "blender": (5, 2, 0),
     "location": "View3D > Sidebar (N) > Physics Bone Helper",
     "description": "Hair that lags, loops and reacts to wind; skirts that follow the thighs",
@@ -24,8 +24,9 @@ if "common" in locals():
     presets = importlib.reload(presets)
     bake = importlib.reload(bake)
     collide_ui = importlib.reload(collide_ui)
+    average = importlib.reload(average)
 else:
-    from . import arrow, bake, collide, collide_ui, colours, common, hair, lang, lang_ja, lang_ko, lang_zh, lang_zt, presets, skirt
+    from . import arrow, average, bake, collide, collide_ui, colours, common, hair, lang, lang_ja, lang_ko, lang_zh, lang_zt, presets, skirt
 
 import bpy
 from bpy.props import EnumProperty, PointerProperty, StringProperty
@@ -456,15 +457,38 @@ class BONEHELPER_PT_collide(BonePanel, bpy.types.Panel):
             layout.label(text=T("Váy cần Thêm Vật lý để va chạm"), icon='INFO')
 
 
+class BONEHELPER_PT_average(BonePanel, bpy.types.Panel):
+    bl_idname = "BONEHELPER_PT_6_average"
+    bl_label = ""
+    bl_order = 6
+    help_text = ("Chia đều độ dài các xương trong một chuỗi mà vẫn giữ đường cong. Nên làm trước khi Bake.\n"
+                 "Vào Edit Mode, chọn các xương nối tiếp nhau (chọn nhiều chuỗi cùng lúc cũng được) rồi bấm nút. Nút này cũng có trong menu chuột phải")
+
+    def draw_header(self, context):
+        self.layout.label(text="Average Bone")
+
+    def draw(self, context):
+        # Mục duy nhất chạy trong Edit Mode, nên không dùng ready().
+        ob = context.active_object
+        if ob is None or ob.type != 'ARMATURE':
+            self.layout.label(text=T("Hãy chọn một Armature"), icon='INFO')
+        elif ob.mode != 'EDIT':
+            self.layout.label(text=T("Hãy vào Edit Mode"), icon='INFO')
+        else:
+            self.layout.operator("bone_helper.average_length", text=T("Chia đều độ dài xương"),
+                                 icon='MOD_LENGTH')
+
+
 # Classes with setting tooltips, registered again when the language changes.
 tip_classes = (presets.BONEHELPER_PG_preset, presets.BONEHELPER_PG_bake,
                presets.BONEHELPER_PG_collider, presets.BONEHELPER_PG_object, BONEHELPER_PG_scene,
                hair.BONEHELPER_OT_hair_add)
 classes = (*(c for c in (*presets.classes, *hair.classes, *bake.classes,
-                         *skirt.classes, *collide_ui.classes)
+                         *skirt.classes, *collide_ui.classes, *average.classes)
              if c not in tip_classes),
            BONEHELPER_OT_help, BONEHELPER_PT_language, BONEHELPER_PT_hair, BONEHELPER_PT_skirt,
-           BONEHELPER_PT_bake, BONEHELPER_PT_colours, BONEHELPER_PT_collide)
+           BONEHELPER_PT_bake, BONEHELPER_PT_colours, BONEHELPER_PT_collide,
+           BONEHELPER_PT_average)
 
 
 def register_tips():
@@ -499,11 +523,13 @@ def register():
     presets.register()
     arrow.register()
     collide_ui.register()
+    average.register()
 
 
 def unregister():
     if bpy.app.timers.is_registered(relocalize):
         bpy.app.timers.unregister(relocalize)
+    average.unregister()
     collide_ui.unregister()
     arrow.unregister()
     presets.unregister()

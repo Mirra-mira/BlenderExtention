@@ -216,4 +216,12 @@ JA = {
     "Armature này chưa có váy nào do Physics Bone Helper tạo": "このアーマチュアにはPhysics Bone Helperが作成したスカートがありません",
     "Đã gỡ {n} xương khỏi phần váy": "スカートの設定から{n}ボーンを解除しました",
     "Đã gỡ hết phần váy": "スカートの設定をすべて削除しました",
+    # Average Bone
+    "Hãy vào Edit Mode": "編集モードにしてください",
+    "Chia đều độ dài xương": "ボーンの長さを均等にする",
+    "Chia đều độ dài các xương trong một chuỗi mà vẫn giữ đường cong. Nên làm trước khi Bake.\nVào Edit Mode, chọn các xương nối tiếp nhau (chọn nhiều chuỗi cùng lúc cũng được) rồi bấm nút. Nút này cũng có trong menu chuột phải": "チェーンのカーブを保ったまま、ボーンの長さを均等にします。ベイクの前に行うのがおすすめです。\n編集モードでつながったボーンを選択し (複数のチェーンも可)、ボタンを押してください。右クリックメニューにもあります",
+    "Chia đều độ dài các xương đang chọn dọc theo chuỗi, giữ nguyên đường cong ban đầu": "選択したボーンの長さをチェーンに沿って均等にします。元のカーブは保たれます",
+    "Cần chọn Armature và ở Edit Mode": "アーマチュアを選択し、編集モードにしてください",
+    "Hãy chọn ít nhất 2 xương nối tiếp nhau": "つながったボーンを2本以上選択してください",
+    "Đã chia đều {n} chuỗi xương": "{n}本のチェーンの長さを均等にしました",
 }

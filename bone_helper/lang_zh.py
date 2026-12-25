@@ -216,4 +216,12 @@ ZH = {
     "Armature này chưa có váy nào do Physics Bone Helper tạo": "此骨架没有由Physics Bone Helper创建的裙子",
     "Đã gỡ {n} xương khỏi phần váy": "已从裙子设置中移除{n}根骨骼",
     "Đã gỡ hết phần váy": "已移除全部裙子设置",
+    # Average Bone
+    "Hãy vào Edit Mode": "请切换到编辑模式",
+    "Chia đều độ dài xương": "平均骨骼长度",
+    "Chia đều độ dài các xương trong một chuỗi mà vẫn giữ đường cong. Nên làm trước khi Bake.\nVào Edit Mode, chọn các xương nối tiếp nhau (chọn nhiều chuỗi cùng lúc cũng được) rồi bấm nút. Nút này cũng có trong menu chuột phải": "在保持曲线的同时平均骨骼链中各骨骼的长度。建议在烘焙之前进行。\n在编辑模式中选择相连的骨骼（可同时选择多条链），然后点击按钮。右键菜单中也有此功能",
+    "Chia đều độ dài các xương đang chọn dọc theo chuỗi, giữ nguyên đường cong ban đầu": "沿骨骼链平均所选骨骼的长度，保持原有曲线",
+    "Cần chọn Armature và ở Edit Mode": "请选择骨架并切换到编辑模式",
+    "Hãy chọn ít nhất 2 xương nối tiếp nhau": "请至少选择 2 根相连的骨骼",
+    "Đã chia đều {n} chuỗi xương": "已平均 {n} 条骨骼链",
 }

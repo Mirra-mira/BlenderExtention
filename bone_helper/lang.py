@@ -224,6 +224,14 @@ EN = {
     "Armature này chưa có váy nào do Physics Bone Helper tạo": "This Armature has no skirt made by Physics Bone Helper",
     "Đã gỡ {n} xương khỏi phần váy": "Removed {n} bones from the skirt setup",
     "Đã gỡ hết phần váy": "Removed the whole skirt setup",
+    # Average Bone
+    "Hãy vào Edit Mode": "Switch to Edit Mode",
+    "Chia đều độ dài xương": "Average Bone Length",
+    "Chia đều độ dài các xương trong một chuỗi mà vẫn giữ đường cong. Nên làm trước khi Bake.\nVào Edit Mode, chọn các xương nối tiếp nhau (chọn nhiều chuỗi cùng lúc cũng được) rồi bấm nút. Nút này cũng có trong menu chuột phải": "Even out the bone lengths in a chain while keeping its curve. Best done before baking.\nIn Edit Mode, select connected bones (several chains at once is fine), then click the button. It is also in the right-click menu",
+    "Chia đều độ dài các xương đang chọn dọc theo chuỗi, giữ nguyên đường cong ban đầu": "Even out the length of the selected bones along each chain, keeping the original curve",
+    "Cần chọn Armature và ở Edit Mode": "Select an Armature and use Edit Mode",
+    "Hãy chọn ít nhất 2 xương nối tiếp nhau": "Select at least 2 bones in a row",
+    "Đã chia đều {n} chuỗi xương": "Evened out {n} bone chains",
 }
 
 # Ngôn ngữ không có ở đây (tiếng Việt) thì dùng thẳng câu gốc trong code.

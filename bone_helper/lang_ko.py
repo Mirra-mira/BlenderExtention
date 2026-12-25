@@ -216,4 +216,12 @@ KO = {
     "Armature này chưa có váy nào do Physics Bone Helper tạo": "이 아마튜어에는 Physics Bone Helper가 만든 스커트가 없습니다",
     "Đã gỡ {n} xương khỏi phần váy": "스커트 설정에서 본 {n}개를 제거했습니다",
     "Đã gỡ hết phần váy": "스커트 설정을 모두 제거했습니다",
+    # Average Bone
+    "Hãy vào Edit Mode": "에디트 모드로 전환하세요",
+    "Chia đều độ dài xương": "본 길이 균등하게",
+    "Chia đều độ dài các xương trong một chuỗi mà vẫn giữ đường cong. Nên làm trước khi Bake.\nVào Edit Mode, chọn các xương nối tiếp nhau (chọn nhiều chuỗi cùng lúc cũng được) rồi bấm nút. Nút này cũng có trong menu chuột phải": "체인의 곡선을 유지하면서 본 길이를 균등하게 나눕니다. 베이크하기 전에 하는 것이 좋습니다.\n에디트 모드에서 이어진 본을 선택하고(여러 체인도 가능) 버튼을 누르세요. 우클릭 메뉴에도 있습니다",
+    "Chia đều độ dài các xương đang chọn dọc theo chuỗi, giữ nguyên đường cong ban đầu": "선택한 본의 길이를 체인을 따라 균등하게 나눕니다. 원래 곡선은 유지됩니다",
+    "Cần chọn Armature và ở Edit Mode": "아마추어를 선택하고 에디트 모드로 전환하세요",
+    "Hãy chọn ít nhất 2 xương nối tiếp nhau": "이어진 본을 2개 이상 선택하세요",
+    "Đã chia đều {n} chuỗi xương": "체인 {n}개의 본 길이를 균등하게 했습니다",
 }
