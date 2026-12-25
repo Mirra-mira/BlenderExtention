@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Helper",
     "author": "Assistant",
-    "version": (2, 2, 0),
+    "version": (2, 3, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > GE Helper",
     "description": (
@@ -36,6 +36,8 @@ bl_info = {
 # 7. Nhân vật: quét modifier đang bật trên các object đang chọn (lấy body làm chuẩn), chọn
 #    Giữ / Bỏ từng modifier, rồi apply những cái được giữ mà vẫn còn shape key.
 #    Export tích "Là nhân vật": xuất rig + mesh + animation ra '<tên>.fbx', không có đuôi.
+# 8. Giao diện có tiếng Việt (câu gốc trong code), Anh, Nhật, Hàn, Trung giản thể và phồn thể.
+#    Câu mới hiện cho người dùng: viết tiếng Việt trong T("..."), rồi thêm bản dịch vào TEXTS.
 # Tên file cũ (tới 2.1.0) là game_engine_material_combiner.py. idname và property vẫn là gemc.* / geh_*
 # để file .blend cũ không mất thiết lập.
 # =============================================================================
@@ -111,19 +113,19 @@ def _ucupaint_source(link):
     yp = tree.yp
     ch = yp.channels.get(link.from_socket.name)
     if ch is None:
-        return None, "không tìm thấy channel Ucupaint '{}'".format(link.from_socket.name)
+        return None, T("không tìm thấy channel Ucupaint '{}'", link.from_socket.name)
 
     bt = yp.bake_targets.get(ch.bake_target_name)
     node = tree.nodes.get(bt.baked_node) if bt else None
     if node is None or node.type != 'TEX_IMAGE' or node.image is None:
-        return None, "channel Ucupaint '{}' chưa bake".format(ch.name)
+        return None, T("channel Ucupaint '{}' chưa bake", ch.name)
 
     subs = (bt.r, bt.g, bt.b, bt.a)
     if ch.type == 'VALUE':
         for i, sub in enumerate(subs):
             if sub.channel_name == ch.name:
                 return ("image", node.image.name, ((i, sub.invert_value),)), None
-        return None, "không đọc được bake target của '{}'".format(ch.name)
+        return None, T("không đọc được bake target của '{}'", ch.name)
 
     # Channel RGB / NORMAL: tìm kênh ảnh chứa từng kênh con 0, 1, 2.
     comps = []
@@ -134,7 +136,7 @@ def _ucupaint_source(link):
             None,
         )
         if found is None:
-            return None, "không đọc được bake target của '{}'".format(ch.name)
+            return None, T("không đọc được bake target của '{}'", ch.name)
         comps.append(found)
     return ("image", node.image.name, tuple(comps)), None
 
@@ -170,7 +172,7 @@ def _resolve_socket(socket, kind):
     if _is_ucupaint_node(node):
         return _ucupaint_source(link)
 
-    return None, "'{}' nối từ node '{}' (không hỗ trợ)".format(socket.name, node.name)
+    return None, T("'{}' nối từ node '{}' (không hỗ trợ)", socket.name, node.name)
 
 
 def _mapping_note(socket):
@@ -191,7 +193,7 @@ def _mapping_note(socket):
         if inp.name == "Vector" or not inp.enabled:
             continue
         if inp.is_linked:
-            return "Mapping {} nối node".format(inp.name)
+            return T("Mapping {} nối node", inp.name)
         # Ảnh là 2D nên trục Z của Location / Scale không có tác dụng.
         values = tuple(inp.default_value) if inp.name == "Rotation" else tuple(inp.default_value)[:2]
         default = 1.0 if inp.name == "Scale" else 0.0
@@ -208,17 +210,17 @@ def analyze_material(mat):
     """
     tree = mat.node_tree if mat else None
     if tree is None:
-        return None, "không dùng node", []
+        return None, T("không dùng node"), []
 
     outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
     if not outputs:
-        return None, "không có Material Output", []
+        return None, T("không có Material Output"), []
     # Ưu tiên output đang active (cái Blender thực sự dùng).
     output = next((n for n in outputs if n.is_active_output), outputs[0])
 
     link = _incoming_link(output.inputs["Surface"])
     if link is None or link.from_node.type != 'BSDF_PRINCIPLED':
-        return None, "Surface không nối từ Principled BSDF", []
+        return None, T("Surface không nối từ Principled BSDF"), []
     bsdf = link.from_node
 
     sources = {"mapping": None}
@@ -228,7 +230,7 @@ def analyze_material(mat):
         src, err = _resolve_socket(socket, kind)
         if key == "base":
             if src is None or src[0] != "image":
-                return None, err or "Base Color không phải ảnh", []
+                return None, err or T("Base Color không phải ảnh"), []
         elif src is None:
             # Map phụ không đọc được -> dùng giá trị hằng trên socket, kèm cảnh báo.
             warnings.append("{}: {}".format(mat.name, err))
@@ -636,9 +638,71 @@ def _remap_mesh(obj, transforms, atlas_mat):
     return out_of_range
 
 
+# ---------- Ngôn ngữ ----------
+# Câu gốc trong code là tiếng Việt. TEXTS (ở cuối file) chứa bản dịch theo đúng thứ tự LANGUAGES.
+
+LANGUAGES = ('EN', 'JA', 'KO', 'ZH', 'ZT')
+
+
+def language():
+    addon = bpy.context.preferences.addons.get(__name__)
+    return addon.preferences.language if addon and addon.preferences else 'VI'
+
+
+def T(text, *args):
+    """Câu theo ngôn ngữ đang chọn, điền args vào các chỗ {}. Chưa có bản dịch -> giữ tiếng Việt."""
+    lang = language()
+    if lang in LANGUAGES and text in TEXTS:
+        text = TEXTS[text][LANGUAGES.index(lang)]
+    return text.format(*args) if args else text
+
+
+def relocalize():
+    """Đăng ký lại các ô thiết lập để tên và chú thích đổi ngôn ngữ. Giá trị trong file vẫn giữ nguyên."""
+    unregister_props()
+    register_props()
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            area.tag_redraw()
+
+
+def _language_changed(self, context):
+    # Đợi Blender xử lý xong ô Ngôn ngữ rồi mới đăng ký lại.
+    if not bpy.app.timers.is_registered(relocalize):
+        bpy.app.timers.register(relocalize, first_interval=0.0)
+
+
+class GEMC_AP_preferences(bpy.types.AddonPreferences):
+    bl_idname = __name__
+
+    # Lưu trong Preferences nên dùng chung cho mọi file .blend.
+    language: EnumProperty(
+        name="Language / Ngôn ngữ", default='VI', update=_language_changed,
+        items=(
+            ('EN', "English", "Show Game Engine Helper in English"),
+            ('VI', "Tiếng Việt", "Hiện Game Engine Helper bằng tiếng Việt"),
+            ('JA', "日本語", "Game Engine Helperを日本語で表示します"),
+            ('KO', "한국어", "Game Engine Helper를 한국어로 표시합니다"),
+            ('ZH', "简体中文", "以简体中文显示Game Engine Helper"),
+            ('ZT', "繁體中文", "以繁體中文顯示Game Engine Helper"),
+        ),
+    )
+
+    def draw(self, context):
+        self.layout.row().prop(self, "language", expand=True)
+
+
+class Described:
+    """Chú thích của nút = bl_description theo ngôn ngữ đang chọn."""
+
+    @classmethod
+    def description(cls, context, properties):
+        return T(cls.bl_description)
+
+
 # ---------- Operator ----------
 
-class GEMC_OT_combine(bpy.types.Operator):
+class GEMC_OT_combine(Described, bpy.types.Operator):
     bl_idname = "gemc.combine"
     bl_label = "Combine Materials"
     bl_description = (
@@ -662,16 +726,16 @@ class GEMC_OT_combine(bpy.types.Operator):
     def invoke(self, context, event):
         objects = selected_mesh_objects(context)
         if not objects:
-            self.report({'ERROR'}, "Chưa chọn object mesh nào")
+            self.report({'ERROR'}, T("Chưa chọn object mesh nào"))
             return {'CANCELLED'}
         valid = [m.name for m in collect_materials(objects) if analyze_material(m)[0]]
         if not valid:
-            self.report({'ERROR'}, "Không có material hợp lệ (Image/Ucupaint baked -> Principled -> Output)")
+            self.report({'ERROR'}, T("Không có material hợp lệ (Image/Ucupaint baked -> Principled -> Output)"))
             return {'CANCELLED'}
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')  # đọc UV phải ở Object Mode
         if update_tiled(context.scene, objects).issuperset(valid):
-            self.report({'ERROR'}, "Mọi material hợp lệ đều có texture lặp, không có gì để gộp (xem danh sách trên panel)")
+            self.report({'ERROR'}, T("Mọi material hợp lệ đều có texture lặp, không có gì để gộp (xem danh sách trên panel)"))
             return {'CANCELLED'}
         self.directory = start_directory(atlas_directory(context.scene)) or self.directory
         # Đã đặt thư mục thì Blender không tự điền tên nữa -> ô tên trống, bấm Combine sẽ báo lỗi.
@@ -689,10 +753,10 @@ class GEMC_OT_combine(bpy.types.Operator):
         base_name = os.path.splitext(bpy.path.basename(self.filename))[0].strip()
         directory = bpy.path.abspath(self.directory)
         if not base_name:
-            self.report({'ERROR'}, "Chưa nhập tên file atlas")
+            self.report({'ERROR'}, T("Chưa nhập tên file atlas"))
             return {'CANCELLED'}
         if not os.path.isdir(directory):
-            self.report({'ERROR'}, "Thư mục lưu atlas không tồn tại: {}".format(directory))
+            self.report({'ERROR'}, T("Thư mục lưu atlas không tồn tại: {}", directory))
             return {'CANCELLED'}
 
         # Sửa UV / material index phải ở Object Mode, nếu không Edit Mode sẽ ghi đè lại.
@@ -705,7 +769,7 @@ class GEMC_OT_combine(bpy.types.Operator):
             if obj.data.uv_layers.active:
                 objects.append(obj)
             else:
-                warnings.append("{}: không có UV map, bỏ qua object".format(obj.name))
+                warnings.append(T("{}: không có UV map, bỏ qua object", obj.name))
 
         # 1. Phân tích material, gom các material có cùng nguồn ảnh vào cùng 1 ô.
         #    Material có texture lặp thì giữ nguyên (material, slot và UV đều không đổi).
@@ -719,7 +783,7 @@ class GEMC_OT_combine(bpy.types.Operator):
             if sources is not None:
                 base_img = bpy.data.images[sources["base"][1]]
                 if base_img.size[0] == 0 or base_img.size[1] == 0:
-                    sources, reason = None, "ảnh Base Color không có dữ liệu (mất file?)"
+                    sources, reason = None, T("ảnh Base Color không có dữ liệu (mất file?)")
             if sources is None:
                 skipped.append("{} ({})".format(mat.name, reason))
                 continue
@@ -728,7 +792,7 @@ class GEMC_OT_combine(bpy.types.Operator):
             tiles.setdefault(key, []).append(mat.name)
 
         if not tiles:
-            self.report({'ERROR'}, "Không có material hợp lệ để gộp ({} material có texture lặp)".format(len(tiled)))
+            self.report({'ERROR'}, T("Không có material hợp lệ để gộp ({} material có texture lặp)", len(tiled)))
             return {'CANCELLED'}
 
         tile_keys = list(tiles)
@@ -750,7 +814,7 @@ class GEMC_OT_combine(bpy.types.Operator):
         rects = [tuple(bpy.data.images[s["base"][1]].size) for s in tile_sources]
         positions, atlas_size = pack_power_of_two(rects, max_size)
         if positions is None:
-            self.report({'ERROR'}, "Không xếp vừa trong atlas {0}x{0}, hãy tăng Max Atlas Size".format(max_size))
+            self.report({'ERROR'}, T("Không xếp vừa trong atlas {0}x{0}, hãy tăng Max Atlas Size", max_size))
             return {'CANCELLED'}
         width, height = atlas_size
 
@@ -831,28 +895,28 @@ class GEMC_OT_combine(bpy.types.Operator):
 
         # 7. Báo cáo.
         if out_of_range:
-            warnings.append("{} UV nằm ngoài 0..1 -> sẽ lấn sang ô khác trong atlas".format(out_of_range))
+            warnings.append(T("{} UV nằm ngoài 0..1 -> sẽ lấn sang ô khác trong atlas", out_of_range))
         for line in skipped:
-            print("[GE Material Combiner] Bỏ qua:", line)
+            print(T("[GE Material Combiner] Bỏ qua:"), line)
         for name in sorted(tiled):
-            print("[GE Material Combiner] Texture lặp, không gộp:", name)
+            print(T("[GE Material Combiner] Texture lặp, không gộp:"), name)
         for line in warnings:
-            print("[GE Material Combiner] Cảnh báo:", line)
+            print(T("[GE Material Combiner] Cảnh báo:"), line)
 
-        msg = "Gộp {} material -> {}.png ({}x{})".format(len(transforms), base_name, width, height)
+        msg = T("Gộp {} material -> {}.png ({}x{})", len(transforms), base_name, width, height)
         if transparent_tiles:
-            msg += " | Atlas có alpha: {} ô trong suốt".format(transparent_tiles)
+            msg += T(" | Atlas có alpha: {} ô trong suốt", transparent_tiles)
         if tiled:
-            msg += " | Không gộp {} material texture lặp".format(len(tiled))
+            msg += T(" | Không gộp {} material texture lặp", len(tiled))
         if skipped:
-            msg += " | Bỏ qua {} material".format(len(skipped))
+            msg += T(" | Bỏ qua {} material", len(skipped))
         if warnings:
-            msg += " | {} cảnh báo (xem System Console)".format(len(warnings))
+            msg += T(" | {} cảnh báo (xem System Console)", len(warnings))
         self.report({'WARNING'} if warnings else {'INFO'}, msg)
         return {'FINISHED'}
 
 
-class GEMC_OT_detect_all(bpy.types.Operator):
+class GEMC_OT_detect_all(Described, bpy.types.Operator):
     bl_idname = "gemc.detect_all"
     bl_label = "Detect All"
     bl_description = (
@@ -893,12 +957,12 @@ class GEMC_OT_detect_all(bpy.types.Operator):
                 found.append(obj)
 
         if not found:
-            self.report({'WARNING'}, "Không tìm thấy object nào có material hợp lệ")
+            self.report({'WARNING'}, T("Không tìm thấy object nào có material hợp lệ"))
             return {'CANCELLED'}
 
         context.view_layer.objects.active = found[0]
         tiled = update_tiled(context.scene, found)
-        self.report({'INFO'}, "Đã chọn {} object có material hợp lệ | {} material texture lặp sẽ không gộp".format(
+        self.report({'INFO'}, T("Đã chọn {} object có material hợp lệ | {} material texture lặp sẽ không gộp",
             len(found), len(tiled)))
         return {'FINISHED'}
 
@@ -909,7 +973,7 @@ class GEMC_TiledItem(bpy.types.PropertyGroup):
     objects: StringProperty()  # tên các object gây ra, mỗi dòng 1 tên
 
 
-class GEMC_OT_check_tiled(bpy.types.Operator):
+class GEMC_OT_check_tiled(Described, bpy.types.Operator):
     bl_idname = "gemc.check_tiled"
     bl_label = "Kiểm tra texture lặp"
     bl_description = (
@@ -921,16 +985,16 @@ class GEMC_OT_check_tiled(bpy.types.Operator):
     def execute(self, context):
         objects = selected_mesh_objects(context)
         if not objects:
-            self.report({'ERROR'}, "Chưa chọn object mesh nào")
+            self.report({'ERROR'}, T("Chưa chọn object mesh nào"))
             return {'CANCELLED'}
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')  # đọc UV phải ở Object Mode
         update_tiled(context.scene, objects)
-        self.report({'INFO'}, "{} material có texture lặp".format(len(context.scene.gemc_tiled)))
+        self.report({'INFO'}, T("{} material có texture lặp", len(context.scene.gemc_tiled)))
         return {'FINISHED'}
 
 
-class GEMC_OT_select_tiled(bpy.types.Operator):
+class GEMC_OT_select_tiled(Described, bpy.types.Operator):
     bl_idname = "gemc.select_tiled"
     bl_label = "Chọn object gây lặp"
     bl_description = "Chọn các object làm material này bị tính là texture lặp"
@@ -946,7 +1010,7 @@ class GEMC_OT_select_tiled(bpy.types.Operator):
         found = [context.view_layer.objects.get(n) for n in names]
         visible = [o for o in found if o is not None and o.visible_get()]
         if not visible:
-            self.report({'WARNING'}, "Không chọn được: object đang ẩn hoặc đã xóa/đổi tên")
+            self.report({'WARNING'}, T("Không chọn được: object đang ẩn hoặc đã xóa/đổi tên"))
             return {'CANCELLED'}
         for obj in context.view_layer.objects:
             obj.select_set(obj in visible)
@@ -954,7 +1018,7 @@ class GEMC_OT_select_tiled(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class GEMC_OT_mark_two_sided(bpy.types.Operator):
+class GEMC_OT_mark_two_sided(Described, bpy.types.Operator):
     bl_idname = "gemc.mark_two_sided"
     bl_label = "Mark Two-Sided"
     bl_description = "Đánh dấu / bỏ đánh dấu 2 mặt cho các object đang chọn (dùng cho nút Split Two-Sided)"
@@ -969,11 +1033,11 @@ class GEMC_OT_mark_two_sided(bpy.types.Operator):
                 obj[TWO_SIDED_PROP] = True
             elif TWO_SIDED_PROP in obj:
                 del obj[TWO_SIDED_PROP]
-        self.report({'INFO'}, "{} {} object".format("Đánh dấu 2 mặt" if self.value else "Bỏ đánh dấu", len(objects)))
+        self.report({'INFO'}, T("{} {} object", T("Đánh dấu 2 mặt") if self.value else T("Bỏ đánh dấu"), len(objects)))
         return {'FINISHED'}
 
 
-class GEMC_OT_split_two_sided(bpy.types.Operator):
+class GEMC_OT_split_two_sided(Described, bpy.types.Operator):
     bl_idname = "gemc.split_two_sided"
     bl_label = "Split Two-Sided"
     bl_description = (
@@ -1028,12 +1092,12 @@ class GEMC_OT_split_two_sided(bpy.types.Operator):
 
         if not changed:
             if already:
-                self.report({'INFO'}, "Đã tách sẵn rồi ({} slot), không có gì cần đổi".format(already))
+                self.report({'INFO'}, T("Đã tách sẵn rồi ({} slot), không có gì cần đổi", already))
             else:
-                self.report({'WARNING'}, "Không có object 2 mặt nào đang dùng material atlas (đã Combine chưa?)")
+                self.report({'WARNING'}, T("Không có object 2 mặt nào đang dùng material atlas (đã Combine chưa?)"))
             return {'CANCELLED'}
-        self.report({'INFO'}, "Đổi {} slot | Material 2 mặt: {}".format(
-            changed, ", ".join(m.name for m in two_sided_mats.values()) or "không"))
+        self.report({'INFO'}, T("Đổi {} slot | Material 2 mặt: {}",
+            changed, ", ".join(m.name for m in two_sided_mats.values()) or T("không")))
         return {'FINISHED'}
 
 
@@ -1063,7 +1127,7 @@ class GEMC_MissingItem(bpy.types.PropertyGroup):
     name: StringProperty()  # tên object thiếu mat
 
 
-class GEMC_OT_check_missing(bpy.types.Operator):
+class GEMC_OT_check_missing(Described, bpy.types.Operator):
     bl_idname = "gemc.check_missing"
     bl_label = "Kiểm tra obj thiếu mat"
     bl_description = (
@@ -1078,12 +1142,12 @@ class GEMC_OT_check_missing(bpy.types.Operator):
         missing = [o for o in objects if is_missing_material(o)]
         store_missing(context.scene, missing)
         context.scene.gemc_missing_checked = True
-        self.report({'INFO'}, "{} / {} mesh {} chưa có mat".format(
-            len(missing), len(objects), "đang chọn" if selected else "trong view layer"))
+        self.report({'INFO'}, T("{} / {} mesh {} chưa có mat",
+            len(missing), len(objects), T("đang chọn") if selected else T("trong view layer")))
         return {'FINISHED'}
 
 
-class GEMC_OT_select_missing(bpy.types.Operator):
+class GEMC_OT_select_missing(Described, bpy.types.Operator):
     bl_idname = "gemc.select_missing"
     bl_label = "Chọn tất cả"
     bl_description = "Chọn object thiếu mat trong viewport (object đang ẩn không chọn được)"
@@ -1107,19 +1171,19 @@ class GEMC_OT_select_missing(bpy.types.Operator):
 
         visible = [o for o in targets if o.visible_get()]
         if not visible:
-            self.report({'WARNING'}, "Không chọn được: object đang ẩn, đã xóa/đổi tên hoặc đã có mat")
+            self.report({'WARNING'}, T("Không chọn được: object đang ẩn, đã xóa/đổi tên hoặc đã có mat"))
             return {'CANCELLED'}
         for obj in context.view_layer.objects:
             obj.select_set(False)
         for obj in visible:
             obj.select_set(True)
         context.view_layer.objects.active = visible[0]
-        self.report({'INFO'}, "Đã chọn {} object ({} đang ẩn)".format(
+        self.report({'INFO'}, T("Đã chọn {} object ({} đang ẩn)",
             len(visible), len(targets) - len(visible)))
         return {'FINISHED'}
 
 
-class GEMC_OT_assign_missing(bpy.types.Operator):
+class GEMC_OT_assign_missing(Described, bpy.types.Operator):
     bl_idname = "gemc.assign_missing"
     bl_label = "Gán mat"
     bl_description = "Gán material đã chọn cho mọi object trong danh sách thiếu mat"
@@ -1149,10 +1213,10 @@ class GEMC_OT_assign_missing(bpy.types.Operator):
         store_missing(context.scene, remaining)
         done = len(targets) - len(remaining)
         if remaining:
-            self.report({'WARNING'}, "Đã gán '{}' cho {} object, còn {} object không sửa được (link từ file khác)".format(
+            self.report({'WARNING'}, T("Đã gán '{}' cho {} object, còn {} object không sửa được (link từ file khác)",
                 mat.name, done, len(remaining)))
         else:
-            self.report({'INFO'}, "Đã gán '{}' cho {} object".format(mat.name, done))
+            self.report({'INFO'}, T("Đã gán '{}' cho {} object", mat.name, done))
         return {'FINISHED'}
 
 
@@ -1204,7 +1268,7 @@ def start_directory(folder):
     return os.path.join(folder, "") if folder else ""
 
 
-class GEMC_OT_pick_export_dir(bpy.types.Operator):
+class GEMC_OT_pick_export_dir(Described, bpy.types.Operator):
     # Thay cho nút thư mục có sẵn của Blender, vì nút đó không cho đặt nơi mở ban đầu.
     bl_idname = "gemc.pick_export_dir"
     bl_label = "Chọn thư mục xuất"
@@ -1225,7 +1289,7 @@ class GEMC_OT_pick_export_dir(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class GEMC_OT_set_export_dir(bpy.types.Operator):
+class GEMC_OT_set_export_dir(Described, bpy.types.Operator):
     bl_idname = "gemc.set_export_dir"
     bl_label = "Đổi thư mục xuất"
     bl_description = (
@@ -1237,10 +1301,10 @@ class GEMC_OT_set_export_dir(bpy.types.Operator):
     def execute(self, context):
         folder = export_directory(context.scene)
         if not folder:
-            self.report({'ERROR'}, "Chưa chọn thư mục xuất và file này chưa Combine (không có thư mục atlas)")
+            self.report({'ERROR'}, T("Chưa chọn thư mục xuất và file này chưa Combine (không có thư mục atlas)"))
             return {'CANCELLED'}
         if not os.path.isdir(folder):
-            self.report({'ERROR'}, "Thư mục không tồn tại: {}".format(folder))
+            self.report({'ERROR'}, T("Thư mục không tồn tại: {}", folder))
             return {'CANCELLED'}
 
         # Exporter chưa đặt tên file -> lấy tên collection.
@@ -1249,17 +1313,17 @@ class GEMC_OT_set_export_dir(bpy.types.Operator):
             for coll, exp in fbx_exporters()
         ]
         if not targets:
-            self.report({'ERROR'}, "File này không có Collection Exporter FBX nào")
+            self.report({'ERROR'}, T("File này không có Collection Exporter FBX nào"))
             return {'CANCELLED'}
         names = [name.lower() for _, name in targets]
         if len(set(names)) < len(names):
             # Trước đó nằm khác thư mục; dồn về 1 chỗ thì file này sẽ đè lên file kia.
-            self.report({'ERROR'}, "Có 2 bộ xuất trùng tên file, hãy đổi tên trước để không ghi đè nhau")
+            self.report({'ERROR'}, T("Có 2 bộ xuất trùng tên file, hãy đổi tên trước để không ghi đè nhau"))
             return {'CANCELLED'}
 
         for exp, name in targets:
             exp.filepath = os.path.join(folder, name)
-        self.report({'INFO'}, "Đã đổi {} bộ xuất FBX sang {}".format(len(targets), folder))
+        self.report({'INFO'}, T("Đã đổi {} bộ xuất FBX sang {}", len(targets), folder))
         return {'FINISHED'}
 
 
@@ -1389,7 +1453,7 @@ def _restore_collection(obj, scene):
     return True
 
 
-class GEMC_OT_mark_role(bpy.types.Operator):
+class GEMC_OT_mark_role(Described, bpy.types.Operator):
     bl_idname = "gemc.mark_role"
     bl_label = "Phân loại"
     bl_description = (
@@ -1418,7 +1482,7 @@ class GEMC_OT_mark_role(bpy.types.Operator):
                 for o in _follow_children(obj):
                     if PREV_COLL_PROP in o:
                         restored += _restore_collection(o, scene)
-            self.report({'INFO'}, "Bỏ phân loại {} object, trả về collection cũ {} object".format(
+            self.report({'INFO'}, T("Bỏ phân loại {} object, trả về collection cũ {} object",
                 len(selected), restored))
             return {'FINISHED'}
 
@@ -1431,12 +1495,12 @@ class GEMC_OT_mark_role(bpy.types.Operator):
                 if o.name not in moved:
                     moved.add(o.name)
                     _move_to_collection(o, target, scene)
-        self.report({'INFO'}, "Mark {} {} object (+{} object con) -> collection '{}'".format(
+        self.report({'INFO'}, T("Mark {} {} object (+{} object con) -> collection '{}'",
             ROLE_INFO[self.role][1], len(selected), len(moved) - len(selected), target.name))
         return {'FINISHED'}
 
 
-class GEMC_OT_select_role(bpy.types.Operator):
+class GEMC_OT_select_role(Described, bpy.types.Operator):
     bl_idname = "gemc.select_role"
     bl_label = "Chọn"
     bl_description = "Chọn mọi object thuộc phân loại này (tính cả object con đi theo cha, bỏ qua object đang ẩn)"
@@ -1452,12 +1516,12 @@ class GEMC_OT_select_role(bpy.types.Operator):
         found = [o for o in context.view_layer.objects if effective_role(o) == self.role]
         visible = [o for o in found if o.visible_get()]
         if not visible:
-            self.report({'WARNING'}, "Không có object {} nào đang hiện".format(ROLE_INFO[self.role][1]))
+            self.report({'WARNING'}, T("Không có object {} nào đang hiện", ROLE_INFO[self.role][1]))
             return {'CANCELLED'}
         for obj in context.view_layer.objects:
             obj.select_set(obj in visible)
         context.view_layer.objects.active = visible[0]
-        self.report({'INFO'}, "Đã chọn {} object ({} đang ẩn)".format(len(visible), len(found) - len(visible)))
+        self.report({'INFO'}, T("Đã chọn {} object ({} đang ẩn)", len(visible), len(found) - len(visible)))
         return {'FINISHED'}
 
 
@@ -1598,7 +1662,7 @@ def export_base_name(scene):
     return name or os.path.splitext(bpy.path.basename(bpy.data.filepath))[0] or "Scene"
 
 
-class GEMC_OT_export_roles(bpy.types.Operator):
+class GEMC_OT_export_roles(Described, bpy.types.Operator):
     bl_idname = "gemc.export_roles"
     bl_label = "Xuất FBX theo phân loại"
     bl_description = (
@@ -1615,15 +1679,15 @@ class GEMC_OT_export_roles(bpy.types.Operator):
         scene = context.scene
         folder = export_directory(scene)
         if not folder:
-            self.report({'ERROR'}, "Chưa chọn thư mục xuất (và file chưa Combine nên không có thư mục atlas)")
+            self.report({'ERROR'}, T("Chưa chọn thư mục xuất (và file chưa Combine nên không có thư mục atlas)"))
             return {'CANCELLED'}
         if not os.path.isdir(folder):
-            self.report({'ERROR'}, "Thư mục không tồn tại: {}".format(folder))
+            self.report({'ERROR'}, T("Thư mục không tồn tại: {}", folder))
             return {'CANCELLED'}
 
         groups = role_objects(scene)
         if not any(groups.values()):
-            self.report({'ERROR'}, "Chưa có object nào được phân loại Static / Dynamic / Prefab")
+            self.report({'ERROR'}, T("Chưa có object nào được phân loại Static / Dynamic / Prefab"))
             return {'CANCELLED'}
 
         base = export_base_name(scene)
@@ -1639,17 +1703,17 @@ class GEMC_OT_export_roles(bpy.types.Operator):
         # Giữ dấu cách trong tên (vd "Folded Shirt.fbx"), chỉ thay ký tự Windows không cho dùng.
         names = ["".join("_" if ch in '<>:"/\\|?*' else ch for ch in ob.name.strip()) for ob in groups['PREFAB']]
         if len({n.lower() for n in names}) < len(names):
-            self.report({'WARNING'}, "Có Prefab trùng tên file, file sau sẽ đè file trước")
+            self.report({'WARNING'}, T("Có Prefab trùng tên file, file sau sẽ đè file trước"))
         for ob, name in zip(groups['PREFAB'], names):
             _export_prefab(ob, os.path.join(folder, PREFAB_FOLDER, name + ".fbx"))
 
         materials = {s.material for role in ROLE_INFO for ob in groups[role]
                      for s in ob.material_slots if s.material}
-        msg = "Xuất vào {}: Static {} obj, Dynamic {} obj, Prefab {} file".format(
+        msg = T("Xuất vào {}: Static {} obj, Dynamic {} obj, Prefab {} file",
             folder, len(groups['STATIC']), len(groups['DYNAMIC']), len(groups['PREFAB']))
         if materials and not any(m.get(ATLAS_PROP) for m in materials):
             # File gốc còn material Ucupaint riêng lẻ; bản cho Unity nên dùng material đã gộp atlas.
-            self.report({'WARNING'}, msg + " | Chưa có material atlas nào (chưa Combine?)")
+            self.report({'WARNING'}, msg + T(" | Chưa có material atlas nào (chưa Combine?)"))
         else:
             self.report({'INFO'}, msg)
         return {'FINISHED'}
@@ -1692,22 +1756,30 @@ def find_body(scene, objects):
     return body
 
 
+_choice_cache = {}
+
+
+def _choice_items(self, context):
+    # Blender không giữ chuỗi của danh sách động -> phải cất lại, nếu không chữ sẽ bị lỗi.
+    lang = language()
+    if lang not in _choice_cache:
+        _choice_cache[lang] = (
+            ('KEEP', T("Giữ"), T("Apply vào mesh, vẫn còn shape key (riêng Armature được giữ nguyên để rig chạy)"), 0),
+            ('DROP', T("Bỏ"), T("Xóa modifier, không apply"), 1),
+        )
+    return _choice_cache[lang]
+
+
 class GEMC_CharModifier(bpy.types.PropertyGroup):
     # name (có sẵn) = tên modifier. Modifier cùng tên + cùng loại trên các object dùng chung 1 lựa chọn.
     mod_type: StringProperty()
-    info: StringProperty()
+    render_only: BoolProperty()  # viewport tắt, chỉ bật render
+    level: IntProperty(default=-1)  # cấp Subdivision, -1 = không phải Subdivision
     on_body: BoolProperty()
-    choice: EnumProperty(
-        name="Lựa chọn",
-        items=(
-            ('KEEP', "Giữ", "Apply vào mesh, vẫn còn shape key (riêng Armature được giữ nguyên để rig chạy)"),
-            ('DROP', "Bỏ", "Xóa modifier, không apply"),
-        ),
-        default='KEEP',
-    )
+    choice: EnumProperty(name="Lựa chọn", items=_choice_items)  # mặc định = mục đầu (Giữ)
 
 
-class GEMC_OT_scan_modifiers(bpy.types.Operator):
+class GEMC_OT_scan_modifiers(Described, bpy.types.Operator):
     bl_idname = "gemc.scan_modifiers"
     bl_label = "Quét modifier"
     bl_description = (
@@ -1724,7 +1796,7 @@ class GEMC_OT_scan_modifiers(bpy.types.Operator):
         scene = context.scene
         objects = character_meshes(context)
         if not objects:
-            self.report({'WARNING'}, "Các object đang chọn không có modifier nào đang bật")
+            self.report({'WARNING'}, T("Các object đang chọn không có modifier nào đang bật"))
             return {'CANCELLED'}
         body = find_body(scene, objects)
         scene.geh_char_body = body
@@ -1742,10 +1814,10 @@ class GEMC_OT_scan_modifiers(bpy.types.Operator):
             item.on_body = obj == body
             item.choice = old.get(key, 'DROP' if mod.type == 'SOLIDIFY' else 'KEEP')
             if mod.type == 'SUBSURF':
-                item.info = "cấp {}".format(mod.levels)
+                item.level = mod.levels
             elif not mod.show_viewport:
-                item.info = "chỉ bật render"
-        self.report({'INFO'}, "Chuẩn: {}. {} modifier trên {} object".format(
+                item.render_only = True
+        self.report({'INFO'}, T("Chuẩn: {}. {} modifier trên {} object",
             body.name, len(found), len(objects)))
         return {'FINISHED'}
 
@@ -1787,8 +1859,8 @@ def _evaluate_shapes(context, obj, applied):
             mesh.vertices.foreach_get("co", co)
             bpy.data.meshes.remove(mesh)
             if not same:
-                raise ValueError("{}: shape key '{}' làm số đỉnh thay đổi sau modifier "
-                                 "(thường do Mirror Merge, Weld hoặc Decimate)".format(obj.name, key.name))
+                raise ValueError(T("{}: shape key '{}' làm số đỉnh thay đổi sau modifier "
+                                 "(thường do Mirror Merge, Weld hoặc Decimate)", obj.name, key.name))
             shapes.append(co)
         return result, shapes
     except Exception:
@@ -1827,16 +1899,16 @@ def _rebuild_shape_keys(obj, old, shapes):
 
 
 def _backup_collection(scene):
-    coll = bpy.data.collections.get(CHAR_BACKUP_COLLECTION)
+    coll = bpy.data.collections.get(T(CHAR_BACKUP_COLLECTION))
     if coll is None:
-        coll = bpy.data.collections.new(CHAR_BACKUP_COLLECTION)
+        coll = bpy.data.collections.new(T(CHAR_BACKUP_COLLECTION))
     if coll not in scene.collection.children_recursive:
         scene.collection.children.link(coll)
     coll.hide_viewport = coll.hide_render = True
     return coll
 
 
-class GEMC_OT_apply_modifiers(bpy.types.Operator):
+class GEMC_OT_apply_modifiers(Described, bpy.types.Operator):
     bl_idname = "gemc.apply_modifiers"
     bl_label = "Apply, giữ shape key"
     bl_description = (
@@ -1855,12 +1927,12 @@ class GEMC_OT_apply_modifiers(bpy.types.Operator):
         choices = {(i.mod_type, i.name): i.choice for i in scene.geh_char_modifiers}
         objects = character_meshes(context)
         if not objects:
-            self.report({'WARNING'}, "Các object đang chọn không có modifier nào đang bật")
+            self.report({'WARNING'}, T("Các object đang chọn không có modifier nào đang bật"))
             return {'CANCELLED'}
         for obj in objects:
             for mod in enabled_modifiers(obj):
                 if (mod.type, mod.name) not in choices:
-                    self.report({'ERROR'}, "{}: modifier '{}' chưa có trong danh sách, hãy Quét lại".format(
+                    self.report({'ERROR'}, T("{}: modifier '{}' chưa có trong danh sách, hãy Quét lại",
                         obj.name, mod.name))
                     return {'CANCELLED'}
 
@@ -1910,7 +1982,7 @@ class GEMC_OT_apply_modifiers(bpy.types.Operator):
                 n_keys += len(shapes)
             if old.users == 0:
                 bpy.data.meshes.remove(old)
-        self.report({'INFO'}, "Đã apply {} object, giữ {} shape key".format(len(results), n_keys))
+        self.report({'INFO'}, T("Đã apply {} object, giữ {} shape key", len(results), n_keys))
         return {'FINISHED'}
 
 
@@ -1936,7 +2008,7 @@ def rig_meshes(scene, rig):
             and (o.parent == rig or o.find_armature() == rig)]
 
 
-class GEMC_OT_export_character(bpy.types.Operator):
+class GEMC_OT_export_character(Described, bpy.types.Operator):
     bl_idname = "gemc.export_character"
     bl_label = "Xuất FBX nhân vật"
     bl_description = (
@@ -1953,18 +2025,18 @@ class GEMC_OT_export_character(bpy.types.Operator):
         scene = context.scene
         folder = export_directory(scene)
         if not folder or not os.path.isdir(folder):
-            self.report({'ERROR'}, "Chưa chọn thư mục xuất, hoặc thư mục không tồn tại: {}".format(folder))
+            self.report({'ERROR'}, T("Chưa chọn thư mục xuất, hoặc thư mục không tồn tại: {}", folder))
             return {'CANCELLED'}
         rig = character_rig(context)
         meshes = rig_meshes(scene, rig) if rig is not None else []
         if not meshes:
-            self.report({'ERROR'}, "Chưa thấy nhân vật: hãy chọn rig hoặc 1 mesh của nhân vật")
+            self.report({'ERROR'}, T("Chưa thấy nhân vật: hãy chọn rig hoặc 1 mesh của nhân vật"))
             return {'CANCELLED'}
         # FBX của Blender bỏ qua modifier trên mesh có shape key, còn mesh khác thì vẫn apply
         # -> các phần sẽ không khớp nhau, nên phải apply ở panel Nhân vật trước.
         pending = [o.name for o in meshes if any(m.type != 'ARMATURE' for m in enabled_modifiers(o))]
         if pending:
-            self.report({'ERROR'}, "Còn modifier chưa apply ở panel Nhân vật: {}".format(", ".join(pending)))
+            self.report({'ERROR'}, T("Còn modifier chưa apply ở panel Nhân vật: {}", ", ".join(pending)))
             return {'CANCELLED'}
 
         path = os.path.join(folder, export_base_name(scene) + ".fbx")
@@ -1978,27 +2050,122 @@ class GEMC_OT_export_character(bpy.types.Operator):
                 bake_anim_use_all_actions=True,  # mỗi action thành 1 clip trong Unity
                 bake_anim_use_nla_strips=False,
             )
-        self.report({'INFO'}, "Đã xuất {}: {} + {} mesh".format(path, rig.name, len(meshes)))
+        self.report({'INFO'}, T("Đã xuất {}: {} + {} mesh", path, rig.name, len(meshes)))
         return {'FINISHED'}
 
 
 # ---------- Panel ----------
 
-def _section(layout, idname, title, icon, default_closed=False):
+# Nội dung nút ? của từng panel / từng mục.
+HELP = {
+    "language": "Chọn ngôn ngữ cho nút, chú thích và thông báo của addon",
+    "environment": (
+        "Chuẩn bị phòng, đồ đạc và cảnh vật trước khi đưa sang Unity.\n"
+        "Gồm gộp atlas, mark 2 mặt, kiểm tra texture lặp, gán material còn thiếu và phân loại object"
+    ),
+    "atlas": (
+        "Gộp nhiều material thành một ảnh atlas và một material, để Unity vẽ nhẹ hơn.\n"
+        "Chọn các mesh rồi bấm Combine Materials và chọn nơi lưu ảnh.\n"
+        "Material có texture lặp được giữ nguyên, không gộp"
+    ),
+    "two_sided": (
+        "Dành cho mesh mỏng cần thấy cả hai mặt, như rèm hoặc lá cây.\n"
+        "Mark các mesh đó, Combine, rồi bấm Split Two-Sided để tách chúng sang material 2 mặt"
+    ),
+    "tiled": (
+        "Tìm material có texture lặp, vì chúng không nằm được trong atlas.\n"
+        "Chọn các mesh rồi bấm Kiểm tra texture lặp. Bấm tên object để chọn nó, hoặc bật Ép gộp để vẫn đưa vào atlas"
+    ),
+    "missing": (
+        "Tìm mesh chưa có material và gán cho chúng một material.\n"
+        "Bấm Kiểm tra obj thiếu mat, chọn material ở ô Mat rồi bấm Gán mat"
+    ),
+    "roles": (
+        "Chia object để xuất FBX.\n"
+        "Static: đứng yên, như tường và sàn. Dynamic: có thể di chuyển, như cửa. Prefab: món dùng lại nhiều lần, mỗi món một file.\n"
+        "Object được chuyển vào collection cùng tên"
+    ),
+    "character": (
+        "Apply modifier cho nhân vật mà vẫn giữ shape key.\n"
+        "Chọn các mesh rồi bấm Quét modifier, chọn Giữ hoặc Bỏ cho từng modifier, sau đó bấm Apply.\n"
+        "Armature chọn Giữ thì không bị apply, để rig vẫn chạy"
+    ),
+    "export": (
+        "Chọn thư mục rồi xuất FBX cho Unity.\n"
+        "Tích Là nhân vật: một file gồm rig, mesh và animation.\n"
+        "Không tích: xuất theo Static / Dynamic / Prefab đã phân loại"
+    ),
+}
+
+
+class GEMC_OT_help(bpy.types.Operator):
+    bl_idname = "gemc.help"
+    bl_label = "Help"
+    bl_options = {'INTERNAL'}
+
+    topic: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        return T(HELP[properties.topic])
+
+    def execute(self, context):
+        lines = T(HELP[self.topic]).split("\n")
+
+        def draw(menu, context):
+            for line in lines:
+                menu.layout.label(text=line)
+        context.window_manager.popup_menu(draw, title="Game Engine Helper", icon='QUESTION')
+        return {'FINISHED'}
+
+
+def _help_button(layout, topic):
+    layout.operator(GEMC_OT_help.bl_idname, text="", icon='QUESTION', emboss=False).topic = topic
+
+
+def _section(layout, idname, title, icon, topic, default_closed=False):
     """Mục gập được (Blender tự nhớ trạng thái mở/đóng). Trả về body, None nếu đang đóng."""
     header, body = layout.panel(idname, default_closed=default_closed)
     header.label(text=title, icon=icon)
+    _help_button(header, topic)
     return body
 
 
-# Tab GE Helper có 3 panel: Môi trường, Nhân vật, Export.
+# Tab GE Helper có 4 panel: Ngôn ngữ, Môi trường, Nhân vật, Export.
+# Blender nhớ vị trí từng panel trong file theo bl_idname, nên đổi thứ tự mặc định thì phải đổi cả
+# số trong bl_idname, nếu không file cũ vẫn giữ thứ tự cũ.
 
-class GEMC_PT_panel(bpy.types.Panel):
-    bl_label = "Môi trường"
+class GEPanel:
+    bl_label = ""  # tiêu đề vẽ ở draw_header để đổi được ngôn ngữ
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "GE Helper"
+    title = ""
+    topic = ""
+
+    def draw_header(self, context):
+        self.layout.label(text=T(self.title))
+
+    def draw_header_preset(self, context):
+        # Dấu ? ở góc phải tiêu đề, vẫn thấy khi panel đang thu gọn.
+        _help_button(self.layout, self.topic)
+
+
+class GEMC_PT_language(GEPanel, bpy.types.Panel):
+    bl_idname = "GEMC_PT_0_language"
     bl_order = 0
+    title = "Ngôn ngữ"
+    topic = "language"
+
+    def draw(self, context):
+        self.layout.prop(context.preferences.addons[__name__].preferences, "language", text="", icon='WORLD')
+
+
+class GEMC_PT_panel(GEPanel, bpy.types.Panel):
+    bl_idname = "GEMC_PT_1_environment"
+    bl_order = 1
+    title = "Môi trường"
+    topic = "environment"
 
     def draw(self, context):
         layout = self.layout
@@ -2009,19 +2176,19 @@ class GEMC_PT_panel(bpy.types.Panel):
             if item.name in bpy.data.materials and not bpy.data.materials[item.name].gemc_force_atlas
         }
 
-        body = _section(layout, "geh_atlas", "Gộp Atlas", 'IMAGE_DATA')
+        body = _section(layout, "geh_atlas", T("Gộp Atlas"), 'IMAGE_DATA', "atlas")
         if body:
             self.draw_atlas(body, scene, objects, tiled_names)
-        body = _section(layout, "geh_two_sided", "Mark 2 Mặt", 'MOD_SOLIDIFY')
+        body = _section(layout, "geh_two_sided", T("Mark 2 Mặt"), 'MOD_SOLIDIFY', "two_sided")
         if body:
             self.draw_two_sided(body, objects)
-        body = _section(layout, "geh_tiled", "Texture lặp", 'TEXTURE')
+        body = _section(layout, "geh_tiled", T("Texture lặp"), 'TEXTURE', "tiled")
         if body:
             self.draw_tiled(body, scene)
-        body = _section(layout, "geh_missing", "Gán mat cho các obj này", 'MATERIAL')
+        body = _section(layout, "geh_missing", T("Gán mat cho các obj này"), 'MATERIAL', "missing")
         if body:
             self.draw_missing(body, scene)
-        body = _section(layout, "geh_roles", "Phân loại Static / Dynamic / Prefab", 'OUTLINER_COLLECTION')
+        body = _section(layout, "geh_roles", T("Phân loại Static / Dynamic / Prefab"), 'OUTLINER_COLLECTION', "roles")
         if body:
             self.draw_roles(body, context)
 
@@ -2030,22 +2197,22 @@ class GEMC_PT_panel(bpy.types.Panel):
         col.prop(scene, "gemc_max_size")
         col.prop(scene, "gemc_padding")
 
-        layout.operator(GEMC_OT_detect_all.bl_idname, icon='VIEWZOOM')
+        layout.operator(GEMC_OT_detect_all.bl_idname, text=T(GEMC_OT_detect_all.bl_label), icon='VIEWZOOM')
 
         row = layout.row()
         row.scale_y = 1.5
-        row.operator(GEMC_OT_combine.bl_idname, icon='IMAGE_DATA')
+        row.operator(GEMC_OT_combine.bl_idname, text=T(GEMC_OT_combine.bl_label), icon='IMAGE_DATA')
 
         # Xem trước material nào được gộp / bị bỏ qua.
         box = layout.box()
         # Bấm vào tiêu đề để ẩn/hiện danh sách; đang ẩn thì không cần phân tích material.
         show = scene.gemc_show_selected
-        box.prop(scene, "gemc_show_selected", text="Đang chọn: {} mesh".format(len(objects)),
+        box.prop(scene, "gemc_show_selected", text=T("Đang chọn: {} mesh", len(objects)),
                  icon='TRIA_DOWN' if show else 'TRIA_RIGHT', emboss=False)
         for mat in collect_materials(objects) if show else ():
             sources, reason, _ = analyze_material(mat)
             if mat.name in tiled_names:
-                box.label(text="{} — texture lặp".format(mat.name), icon='X')
+                box.label(text=T("{} — texture lặp", mat.name), icon='X')
             elif sources is not None:
                 box.label(text=mat.name, icon='CHECKMARK')
             else:
@@ -2056,10 +2223,10 @@ class GEMC_PT_panel(bpy.types.Panel):
         n_two = sum(1 for o in objects if o.get(TWO_SIDED_PROP))
         col = layout.column(align=True)
         row = col.row(align=True)
-        row.operator(GEMC_OT_mark_two_sided.bl_idname, text="Mark 2 Mặt").value = True
-        row.operator(GEMC_OT_mark_two_sided.bl_idname, text="Bỏ Mark").value = False
-        col.operator(GEMC_OT_split_two_sided.bl_idname, icon='MOD_SOLIDIFY')
-        col.label(text="Đánh dấu 2 mặt: {} / {} mesh".format(n_two, len(objects)))
+        row.operator(GEMC_OT_mark_two_sided.bl_idname, text=T("Mark 2 Mặt")).value = True
+        row.operator(GEMC_OT_mark_two_sided.bl_idname, text=T("Bỏ Mark")).value = False
+        col.operator(GEMC_OT_split_two_sided.bl_idname, text=T(GEMC_OT_split_two_sided.bl_label), icon='MOD_SOLIDIFY')
+        col.label(text=T("Đánh dấu 2 mặt: {} / {} mesh", n_two, len(objects)))
 
     def draw_roles(self, layout, context):
         scene = context.scene
@@ -2067,7 +2234,7 @@ class GEMC_PT_panel(bpy.types.Panel):
         row = col.row(align=True)
         for role, label, icon, _, _ in ROLES:
             row.operator(GEMC_OT_mark_role.bl_idname, text=label, icon=icon).role = role
-        col.operator(GEMC_OT_mark_role.bl_idname, text="Bỏ phân loại", icon='X').role = 'NONE'
+        col.operator(GEMC_OT_mark_role.bl_idname, text=T("Bỏ phân loại"), icon='X').role = 'NONE'
 
         counts = {role: 0 for role in ROLE_INFO}
         for ob in scene.objects:
@@ -2078,17 +2245,17 @@ class GEMC_PT_panel(bpy.types.Panel):
         for role, label, icon, prop, _ in ROLES:
             row = box.row(align=True)
             row.label(text="{}: {} obj".format(label, counts[role]), icon=icon)
-            row.operator(GEMC_OT_select_role.bl_idname, text="Chọn", icon='RESTRICT_SELECT_OFF').role = role
+            row.operator(GEMC_OT_select_role.bl_idname, text=T("Chọn"), icon='RESTRICT_SELECT_OFF').role = role
         active = context.active_object
         if active is not None:
             role = effective_role(active)
             own = active.get(ROLE_PROP) in ROLE_INFO
-            box.label(text="{}: {}".format(active.name, (ROLE_INFO[role][1] + ("" if own else " (theo cha)"))
-                                           if role else "chưa phân loại"))
+            box.label(text="{}: {}".format(active.name, (ROLE_INFO[role][1] + ("" if own else T(" (theo cha)")))
+                                           if role else T("chưa phân loại")))
 
         # Tên collection cho từng vai trò (đổi được, vd "Room Static" của file có sẵn).
         sub = layout.column(align=True)
-        sub.label(text="Tên collection:")
+        sub.label(text=T("Tên collection:"))
         for role, label, _, prop, _ in ROLES:
             sub.prop(scene, prop, text=label)
 
@@ -2096,10 +2263,10 @@ class GEMC_PT_panel(bpy.types.Panel):
         # Material có texture lặp: không gộp, trừ khi bật "Ép gộp".
         # Đọc kết quả đã lưu (không xét UV ở đây vì panel vẽ lại liên tục, sẽ giật).
         box = layout
-        box.operator(GEMC_OT_check_tiled.bl_idname, icon='VIEWZOOM')
+        box.operator(GEMC_OT_check_tiled.bl_idname, text=T(GEMC_OT_check_tiled.bl_label), icon='VIEWZOOM')
         if scene.gemc_tiled_checked:
             # Bấm vào tiêu đề để ẩn/hiện danh sách material lặp.
-            box.prop(scene, "gemc_show_tiled", text="Texture lặp: {} mat".format(len(scene.gemc_tiled)),
+            box.prop(scene, "gemc_show_tiled", text=T("Texture lặp: {} mat", len(scene.gemc_tiled)),
                      icon='TRIA_DOWN' if scene.gemc_show_tiled else 'TRIA_RIGHT', emboss=False)
         for item in scene.gemc_tiled if scene.gemc_show_tiled else ():
             mat = bpy.data.materials.get(item.name)
@@ -2119,36 +2286,35 @@ class GEMC_PT_panel(bpy.types.Panel):
     def draw_missing(self, layout, scene):
         # Tìm object chưa có mat và gán 1 mat thay thế.
         box = layout
-        box.operator(GEMC_OT_check_missing.bl_idname, icon='VIEWZOOM')
+        box.operator(GEMC_OT_check_missing.bl_idname, text=T(GEMC_OT_check_missing.bl_label), icon='VIEWZOOM')
         if scene.gemc_missing_checked:
             # Bấm vào tiêu đề để ẩn/hiện danh sách object thiếu mat.
-            box.prop(scene, "gemc_show_missing", text="Thiếu mat: {} obj".format(len(scene.gemc_missing)),
+            box.prop(scene, "gemc_show_missing", text=T("Thiếu mat: {} obj", len(scene.gemc_missing)),
                      icon='TRIA_DOWN' if scene.gemc_show_missing else 'TRIA_RIGHT', emboss=False)
         if scene.gemc_missing and scene.gemc_show_missing:
             box.template_list("GEMC_UL_missing", "", scene, "gemc_missing",
                               scene, "gemc_missing_index", rows=3, maxrows=10)
         if scene.gemc_missing:
-            box.operator(GEMC_OT_select_missing.bl_idname, icon='RESTRICT_SELECT_OFF')
+            box.operator(GEMC_OT_select_missing.bl_idname, text=T(GEMC_OT_select_missing.bl_label), icon='RESTRICT_SELECT_OFF')
         box.prop(scene, "gemc_fill_material", text="Mat")
-        box.operator(GEMC_OT_assign_missing.bl_idname, icon='CHECKMARK')
+        box.operator(GEMC_OT_assign_missing.bl_idname, text=T(GEMC_OT_assign_missing.bl_label), icon='CHECKMARK')
 
 
-class GEMC_PT_character(bpy.types.Panel):
-    bl_label = "Nhân vật"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "GE Helper"
-    bl_order = 1
+class GEMC_PT_character(GEPanel, bpy.types.Panel):
+    bl_idname = "GEMC_PT_2_character"
+    bl_order = 2
+    title = "Nhân vật"
+    topic = "character"
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
         layout.prop(scene, "geh_char_body", text="Body")
-        layout.operator(GEMC_OT_scan_modifiers.bl_idname, icon='VIEWZOOM')
+        layout.operator(GEMC_OT_scan_modifiers.bl_idname, text=T(GEMC_OT_scan_modifiers.bl_label), icon='VIEWZOOM')
         items = scene.geh_char_modifiers
         if not items:
             return
-        for on_body, title in ((True, "Modifier của body:"), (False, "Chỉ có trên object khác:")):
+        for on_body, title in ((True, T("Modifier của body:")), (False, T("Chỉ có trên object khác:"))):
             group = [i for i in items if i.on_body == on_body]
             if not group:
                 continue
@@ -2156,21 +2322,26 @@ class GEMC_PT_character(bpy.types.Panel):
             col.label(text=title)
             for item in group:
                 split = col.split(factor=0.6)
-                info = "giữ cho rig" if item.mod_type == 'ARMATURE' and item.choice == 'KEEP' else item.info
+                info = ""
+                if item.mod_type == 'ARMATURE' and item.choice == 'KEEP':
+                    info = T("giữ cho rig")
+                elif item.level >= 0:
+                    info = T("cấp {}", item.level)
+                elif item.render_only:
+                    info = T("chỉ bật render")
                 split.label(text="{} ({})".format(item.name, info) if info else item.name)
                 split.row(align=True).prop(item, "choice", expand=True)
         layout.prop(scene, "geh_char_backup")
         row = layout.row()
         row.scale_y = 1.3
-        row.operator(GEMC_OT_apply_modifiers.bl_idname, icon='CHECKMARK')
+        row.operator(GEMC_OT_apply_modifiers.bl_idname, text=T(GEMC_OT_apply_modifiers.bl_label), icon='CHECKMARK')
 
 
-class GEMC_PT_export(bpy.types.Panel):
-    bl_label = "Export"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "GE Helper"
-    bl_order = 2
+class GEMC_PT_export(GEPanel, bpy.types.Panel):
+    bl_idname = "GEMC_PT_3_export"
+    bl_order = 3
+    title = "Export"
+    topic = "export"
 
     def draw(self, context):
         layout = self.layout
@@ -2182,15 +2353,15 @@ class GEMC_PT_export(bpy.types.Panel):
         row.operator(GEMC_OT_pick_export_dir.bl_idname, text="", icon='FILE_FOLDER')
         folder = export_directory(scene)
         if not scene.gemc_export_dir:
-            box.label(text="Trống: dùng thư mục atlas" if folder else "Trống: chưa có thư mục atlas")
-        box.operator(GEMC_OT_set_export_dir.bl_idname, icon='CHECKMARK')
+            box.label(text=T("Trống: dùng thư mục atlas") if folder else T("Trống: chưa có thư mục atlas"))
+        box.operator(GEMC_OT_set_export_dir.bl_idname, text=T(GEMC_OT_set_export_dir.bl_label), icon='CHECKMARK')
         for coll, exp in fbx_exporters():
             path = os.path.normpath(bpy.path.abspath(exp.filepath)) if exp.filepath else ""
             current = os.path.dirname(path)
             same = bool(folder) and os.path.normcase(current) == os.path.normcase(folder)
             col = box.column(align=True)
             # Dấu tick = đang trỏ đúng thư mục xuất ở trên.
-            col.label(text="{}: {}".format(coll.name, os.path.basename(path) or "chưa đặt"),
+            col.label(text="{}: {}".format(coll.name, os.path.basename(path) or T("chưa đặt")),
                       icon='CHECKMARK' if same else 'ERROR')
             # Panel hẹp nên chỉ hiện 3 cấp thư mục cuối.
             parts = current.split(os.sep)
@@ -2198,7 +2369,7 @@ class GEMC_PT_export(bpy.types.Panel):
 
         # Xuất theo phân loại Static / Dynamic / Prefab vào cùng thư mục ở trên.
         box = layout.box()
-        box.prop(scene, "geh_export_name", text="Tên")
+        box.prop(scene, "geh_export_name", text=T("Tên"))
         box.prop(scene, "geh_export_character")
         base = export_base_name(scene)
         col = box.column(align=True)
@@ -2206,17 +2377,1165 @@ class GEMC_PT_export(bpy.types.Panel):
             # Nhân vật: 1 file, không có đuôi Static / Dynamic.
             rig = character_rig(context)
             col.label(text="{}.fbx".format(base))
-            col.label(text="{} + {} mesh, kèm animation".format(rig.name, len(rig_meshes(scene, rig)))
-                      if rig is not None else "Chọn rig hoặc 1 mesh của nhân vật")
+            col.label(text=T("{} + {} mesh, kèm animation", rig.name, len(rig_meshes(scene, rig)))
+                      if rig is not None else T("Chọn rig hoặc 1 mesh của nhân vật"))
             row = box.row()
             row.scale_y = 1.3
-            row.operator(GEMC_OT_export_character.bl_idname, icon='EXPORT')
+            row.operator(GEMC_OT_export_character.bl_idname, text=T(GEMC_OT_export_character.bl_label), icon='EXPORT')
             return
         col.label(text="{} Static.fbx / {} Dynamic.fbx".format(base, base))
-        col.label(text="{}/<tên món>.fbx (origin giữa đáy)".format(PREFAB_FOLDER))
+        col.label(text=T("{}/<tên món>.fbx (origin giữa đáy)", PREFAB_FOLDER))
         row = box.row()
         row.scale_y = 1.3
-        row.operator(GEMC_OT_export_roles.bl_idname, icon='EXPORT')
+        row.operator(GEMC_OT_export_roles.bl_idname, text=T(GEMC_OT_export_roles.bl_label), icon='EXPORT')
+
+
+# ---------- Bản dịch ----------
+# "câu gốc tiếng Việt": (Anh, Nhật, Hàn, Trung giản thể, Trung phồn thể) - cùng thứ tự LANGUAGES.
+
+TEXTS = {
+    "Ngôn ngữ": (
+        "Language",
+        "言語",
+        "언어",
+        "语言",
+        "語言",
+    ),
+    "Môi trường": (
+        "Environment",
+        "環境",
+        "환경",
+        "环境",
+        "環境",
+    ),
+    "Nhân vật": (
+        "Character",
+        "キャラクター",
+        "캐릭터",
+        "角色",
+        "角色",
+    ),
+    "Export": (
+        "Export",
+        "エクスポート",
+        "내보내기",
+        "导出",
+        "匯出",
+    ),
+    "Gộp Atlas": (
+        "Combine Atlas",
+        "アトラス結合",
+        "아틀라스 합치기",
+        "合并图集",
+        "合併圖集",
+    ),
+    "Mark 2 Mặt": (
+        "Mark Two-Sided",
+        "両面マーク",
+        "양면 표시",
+        "标记双面",
+        "標記雙面",
+    ),
+    "Bỏ Mark": (
+        "Unmark",
+        "マーク解除",
+        "표시 해제",
+        "取消标记",
+        "取消標記",
+    ),
+    "Texture lặp": (
+        "Tiling Textures",
+        "繰り返しテクスチャ",
+        "반복 텍스처",
+        "重复纹理",
+        "重複紋理",
+    ),
+    "Gán mat cho các obj này": (
+        "Assign Missing Materials",
+        "マテリアル未設定に割り当て",
+        "빠진 머티리얼 지정",
+        "补上缺失材质",
+        "補上缺失材質",
+    ),
+    "Phân loại Static / Dynamic / Prefab": (
+        "Sort Static / Dynamic / Prefab",
+        "分類 Static / Dynamic / Prefab",
+        "분류 Static / Dynamic / Prefab",
+        "分类 Static / Dynamic / Prefab",
+        "分類 Static / Dynamic / Prefab",
+    ),
+    "Đang chọn: {} mesh": (
+        "Selected: {} meshes",
+        "選択中: メッシュ{}個",
+        "선택됨: 메시 {}개",
+        "已选择: {} 个网格",
+        "已選擇: {} 個網格",
+    ),
+    "{} — texture lặp": (
+        "{} — tiling texture",
+        "{} — 繰り返しテクスチャ",
+        "{} — 반복 텍스처",
+        "{} — 重复纹理",
+        "{} — 重複紋理",
+    ),
+    "Đánh dấu 2 mặt: {} / {} mesh": (
+        "Marked two-sided: {} / {} meshes",
+        "両面マーク: {} / {} メッシュ",
+        "양면 표시: 메시 {} / {}개",
+        "已标记双面: {} / {} 个网格",
+        "已標記雙面: {} / {} 個網格",
+    ),
+    "Bỏ phân loại": (
+        "Clear Sorting",
+        "分類を解除",
+        "분류 해제",
+        "取消分类",
+        "取消分類",
+    ),
+    "Chọn": (
+        "Select",
+        "選択",
+        "선택",
+        "选择",
+        "選擇",
+    ),
+    " (theo cha)": (
+        " (from parent)",
+        " (親に従う)",
+        " (부모 따름)",
+        " (跟随父级)",
+        " (跟隨父級)",
+    ),
+    "chưa phân loại": (
+        "not sorted",
+        "未分類",
+        "분류 안 됨",
+        "未分类",
+        "未分類",
+    ),
+    "Tên collection:": (
+        "Collection names:",
+        "コレクション名:",
+        "컬렉션 이름:",
+        "集合名称:",
+        "集合名稱:",
+    ),
+    "Texture lặp: {} mat": (
+        "Tiling textures: {} mats",
+        "繰り返しテクスチャ: {}個",
+        "반복 텍스처: {}개",
+        "重复纹理: {} 个材质",
+        "重複紋理: {} 個材質",
+    ),
+    "Thiếu mat: {} obj": (
+        "Missing material: {} obj",
+        "マテリアルなし: {}個",
+        "머티리얼 없음: {}개",
+        "缺少材质: {} 个物体",
+        "缺少材質: {} 個物體",
+    ),
+    "Modifier của body:": (
+        "Body modifiers:",
+        "ボディのモディファイアー:",
+        "바디의 모디파이어:",
+        "身体的修改器:",
+        "身體的修改器:",
+    ),
+    "Chỉ có trên object khác:": (
+        "Only on other objects:",
+        "他のオブジェクトのみ:",
+        "다른 오브젝트에만 있음:",
+        "仅在其他物体上:",
+        "僅在其他物體上:",
+    ),
+    "giữ cho rig": (
+        "for the rig",
+        "リグ用に残す",
+        "리그용",
+        "保留给骨架",
+        "保留給骨架",
+    ),
+    "cấp {}": (
+        "level {}",
+        "レベル{}",
+        "레벨 {}",
+        "级别 {}",
+        "級別 {}",
+    ),
+    "chỉ bật render": (
+        "render only",
+        "レンダーのみ",
+        "렌더에서만 켜짐",
+        "仅渲染启用",
+        "僅渲染啟用",
+    ),
+    "Trống: dùng thư mục atlas": (
+        "Empty: uses the atlas folder",
+        "空欄: アトラスのフォルダーを使用",
+        "비어 있음: 아틀라스 폴더 사용",
+        "留空: 使用图集文件夹",
+        "留空: 使用圖集資料夾",
+    ),
+    "Trống: chưa có thư mục atlas": (
+        "Empty: no atlas folder yet",
+        "空欄: アトラスのフォルダーがまだありません",
+        "비어 있음: 아틀라스 폴더가 아직 없음",
+        "留空: 还没有图集文件夹",
+        "留空: 還沒有圖集資料夾",
+    ),
+    "chưa đặt": (
+        "not set",
+        "未設定",
+        "설정 안 됨",
+        "未设置",
+        "未設定",
+    ),
+    "Tên": (
+        "Name",
+        "名前",
+        "이름",
+        "名称",
+        "名稱",
+    ),
+    "{} + {} mesh, kèm animation": (
+        "{} + {} meshes, with animation",
+        "{} + メッシュ{}個、アニメーション付き",
+        "{} + 메시 {}개, 애니메이션 포함",
+        "{} + {} 个网格，含动画",
+        "{} + {} 個網格，含動畫",
+    ),
+    "Chọn rig hoặc 1 mesh của nhân vật": (
+        "Select the rig or one character mesh",
+        "リグかキャラのメッシュを1つ選択",
+        "리그나 캐릭터 메시 하나를 선택하세요",
+        "请选择骨架或角色的一个网格",
+        "請選擇骨架或角色的一個網格",
+    ),
+    "{}/<tên món>.fbx (origin giữa đáy)": (
+        "{}/<item name>.fbx (origin at bottom center)",
+        "{}/<アイテム名>.fbx (原点は底面中央)",
+        "{}/<아이템 이름>.fbx (원점은 바닥 중앙)",
+        "{}/<物件名>.fbx (原点在底部中心)",
+        "{}/<物件名>.fbx (原點在底部中心)",
+    ),
+    "Chọn ngôn ngữ cho nút, chú thích và thông báo của addon": (
+        "Choose the language of the add-on's buttons, tooltips and messages",
+        "アドオンのボタン、ツールチップ、メッセージの言語を選びます",
+        "애드온의 버튼, 툴팁, 메시지 언어를 선택합니다",
+        "选择插件按钮、提示和消息的语言",
+        "選擇外掛按鈕、提示和訊息的語言",
+    ),
+    "Chuẩn bị phòng, đồ đạc và cảnh vật trước khi đưa sang Unity.\nGồm gộp atlas, mark 2 mặt, kiểm tra texture lặp, gán material còn thiếu và phân loại object": (
+        "Prepare rooms, props and scenery before moving them to Unity.\nCombine atlases, mark two-sided meshes, check tiling textures, fill in missing materials and sort objects",
+        "部屋、小物、背景をUnityに持っていく前の準備をします。\nアトラス結合、両面マーク、繰り返しテクスチャの確認、未設定マテリアルの割り当て、オブジェクトの分類ができます",
+        "방, 소품, 배경을 Unity로 옮기기 전에 준비합니다.\n아틀라스 합치기, 양면 표시, 반복 텍스처 확인, 빠진 머티리얼 지정, 오브젝트 분류를 할 수 있습니다",
+        "在导入 Unity 之前准备房间、道具和场景。\n包括合并图集、标记双面、检查重复纹理、补上缺失材质以及对物体分类",
+        "在匯入 Unity 之前準備房間、道具和場景。\n包括合併圖集、標記雙面、檢查重複紋理、補上缺失材質以及對物體分類",
+    ),
+    "Gộp nhiều material thành một ảnh atlas và một material, để Unity vẽ nhẹ hơn.\nChọn các mesh rồi bấm Combine Materials và chọn nơi lưu ảnh.\nMaterial có texture lặp được giữ nguyên, không gộp": (
+        "Merge many materials into one atlas image and one material, so Unity draws them faster.\nSelect the meshes, click Combine Materials and choose where to save the image.\nMaterials with tiling textures are left as they are",
+        "複数のマテリアルを1枚のアトラス画像と1つのマテリアルにまとめ、Unityの描画を軽くします。\nメッシュを選んで「マテリアルを結合」を押し、画像の保存先を選びます。\n繰り返しテクスチャのマテリアルは結合せず、そのまま残します",
+        "여러 머티리얼을 아틀라스 이미지 한 장과 머티리얼 하나로 합쳐 Unity에서 더 가볍게 그립니다.\n메시를 선택하고 '머티리얼 합치기'를 누른 뒤 이미지 저장 위치를 고르세요.\n반복 텍스처를 쓰는 머티리얼은 합치지 않고 그대로 둡니다",
+        "将多个材质合并为一张图集和一个材质，让 Unity 绘制更轻量。\n选择网格，点击“合并材质”，然后选择图片保存位置。\n带重复纹理的材质保持不变，不会合并",
+        "將多個材質合併為一張圖集和一個材質，讓 Unity 繪製更輕量。\n選擇網格，點擊「合併材質」，然後選擇圖片儲存位置。\n帶重複紋理的材質保持不變，不會合併",
+    ),
+    "Dành cho mesh mỏng cần thấy cả hai mặt, như rèm hoặc lá cây.\nMark các mesh đó, Combine, rồi bấm Split Two-Sided để tách chúng sang material 2 mặt": (
+        "For thin meshes that must be visible from both sides, such as curtains or leaves.\nMark them, combine, then click Split Two-Sided to move them to a two-sided material",
+        "カーテンや葉など、両面が見える必要のある薄いメッシュ用です。\nマークして結合したあと「両面を分離」を押すと、両面用マテリアルに分かれます",
+        "커튼이나 나뭇잎처럼 양쪽 면이 모두 보여야 하는 얇은 메시용입니다.\n메시를 표시하고 합친 다음 '양면 분리'를 누르면 양면 머티리얼로 나뉩니다",
+        "用于需要两面都可见的薄网格，例如窗帘或树叶。\n先标记这些网格，合并后点击“拆分双面”，将它们移到双面材质",
+        "用於需要兩面都可見的薄網格，例如窗簾或樹葉。\n先標記這些網格，合併後點擊「拆分雙面」，將它們移到雙面材質",
+    ),
+    "Tìm material có texture lặp, vì chúng không nằm được trong atlas.\nChọn các mesh rồi bấm Kiểm tra texture lặp. Bấm tên object để chọn nó, hoặc bật Ép gộp để vẫn đưa vào atlas": (
+        "Find materials with tiling textures, because they do not fit in an atlas.\nSelect the meshes and click Check Tiling Textures. Click an object name to select it, or turn on Force Combine to put it in the atlas anyway",
+        "アトラスに入れられない、繰り返しテクスチャのマテリアルを探します。\nメッシュを選んで「繰り返しテクスチャを確認」を押します。オブジェクト名を押すと選択でき、「強制結合」をオンにするとそのままアトラスに入れます",
+        "아틀라스에 넣을 수 없는 반복 텍스처 머티리얼을 찾습니다.\n메시를 선택하고 '반복 텍스처 확인'을 누르세요. 오브젝트 이름을 누르면 선택되고, '강제 합치기'를 켜면 그대로 아틀라스에 넣습니다",
+        "查找带重复纹理的材质，因为它们无法放入图集。\n选择网格后点击“检查重复纹理”。点击物体名称可选中它，或启用“强制合并”仍将其放入图集",
+        "尋找帶重複紋理的材質，因為它們無法放入圖集。\n選擇網格後點擊「檢查重複紋理」。點擊物體名稱可選中它，或啟用「強制合併」仍將其放入圖集",
+    ),
+    "Tìm mesh chưa có material và gán cho chúng một material.\nBấm Kiểm tra obj thiếu mat, chọn material ở ô Mat rồi bấm Gán mat": (
+        "Find meshes without a material and give them one.\nClick Check Missing Materials, pick a material in Mat, then click Assign Material",
+        "マテリアルのないメッシュを探して割り当てます。\n「マテリアルなしを確認」を押し、Mat欄でマテリアルを選んで「マテリアルを割り当て」を押します",
+        "머티리얼이 없는 메시를 찾아 지정합니다.\n'머티리얼 없는 오브젝트 확인'을 누르고 Mat 칸에서 머티리얼을 고른 뒤 '머티리얼 지정'을 누르세요",
+        "查找没有材质的网格并为其指定材质。\n点击“检查缺失材质”，在 Mat 栏选择材质，然后点击“指定材质”",
+        "尋找沒有材質的網格並為其指定材質。\n點擊「檢查缺失材質」，在 Mat 欄選擇材質，然後點擊「指定材質」",
+    ),
+    "Chia object để xuất FBX.\nStatic: đứng yên, như tường và sàn. Dynamic: có thể di chuyển, như cửa. Prefab: món dùng lại nhiều lần, mỗi món một file.\nObject được chuyển vào collection cùng tên": (
+        "Sort objects for FBX export.\nStatic: never moves, such as walls and floors. Dynamic: can move, such as doors. Prefab: reused items, one file each.\nObjects are moved to the collection of the same name",
+        "FBXエクスポート用にオブジェクトを分けます。\nStatic: 壁や床など動かないもの。Dynamic: ドアなど動くもの。Prefab: 何度も使うもので、1つずつ別ファイルになります。\nオブジェクトは同じ名前のコレクションに移動します",
+        "FBX 내보내기를 위해 오브젝트를 나눕니다.\nStatic: 벽, 바닥처럼 움직이지 않는 것. Dynamic: 문처럼 움직일 수 있는 것. Prefab: 여러 번 쓰는 아이템으로, 하나씩 별도 파일이 됩니다.\n오브젝트는 같은 이름의 컬렉션으로 옮겨집니다",
+        "为 FBX 导出对物体分类。\nStatic: 固定不动，如墙和地板。Dynamic: 可以移动，如门。Prefab: 重复使用的物件，每个一个文件。\n物体会被移到同名集合中",
+        "為 FBX 匯出對物體分類。\nStatic: 固定不動，如牆和地板。Dynamic: 可以移動，如門。Prefab: 重複使用的物件，每個一個檔案。\n物體會被移到同名集合中",
+    ),
+    "Apply modifier cho nhân vật mà vẫn giữ shape key.\nChọn các mesh rồi bấm Quét modifier, chọn Giữ hoặc Bỏ cho từng modifier, sau đó bấm Apply.\nArmature chọn Giữ thì không bị apply, để rig vẫn chạy": (
+        "Apply modifiers on a character and keep its shape keys.\nSelect the meshes, click Scan Modifiers, choose Keep or Drop for each modifier, then click Apply.\nAn Armature set to Keep is not applied, so the rig still works",
+        "シェイプキーを残したまま、キャラクターのモディファイアーを適用します。\nメッシュを選んで「モディファイアーをスキャン」を押し、それぞれ「残す」か「外す」を選んで適用します。\n「残す」にしたアーマチュアは適用されず、リグはそのまま動きます",
+        "셰이프 키를 유지한 채 캐릭터의 모디파이어를 적용합니다.\n메시를 선택하고 '모디파이어 스캔'을 누른 뒤, 각각 유지 또는 제거를 고르고 적용을 누르세요.\n유지로 둔 아마튜어는 적용되지 않으므로 리그가 계속 작동합니다",
+        "为角色应用修改器，同时保留形态键。\n选择网格后点击“扫描修改器”，为每个修改器选择保留或去除，然后点击应用。\n选择保留的骨架修改器不会被应用，因此绑定仍可使用",
+        "為角色套用修改器，同時保留形態鍵。\n選擇網格後點擊「掃描修改器」，為每個修改器選擇保留或去除，然後點擊套用。\n選擇保留的骨架修改器不會被套用，因此綁定仍可使用",
+    ),
+    "Chọn thư mục rồi xuất FBX cho Unity.\nTích Là nhân vật: một file gồm rig, mesh và animation.\nKhông tích: xuất theo Static / Dynamic / Prefab đã phân loại": (
+        "Choose a folder and export FBX files for Unity.\nWith Is Character on: one file with the rig, meshes and animation.\nWith it off: export the sorted Static / Dynamic / Prefab objects",
+        "フォルダーを選んでUnity用のFBXを書き出します。\n「キャラクター」オン: リグ、メッシュ、アニメーションを1ファイルに出力。\nオフ: 分類したStatic / Dynamic / Prefabごとに出力",
+        "폴더를 고르고 Unity용 FBX를 내보냅니다.\n'캐릭터' 켜짐: 리그, 메시, 애니메이션을 한 파일로 내보냅니다.\n꺼짐: 분류한 Static / Dynamic / Prefab별로 내보냅니다",
+        "选择文件夹并为 Unity 导出 FBX。\n勾选“是角色”: 导出一个包含骨架、网格和动画的文件。\n不勾选: 按 Static / Dynamic / Prefab 分类导出",
+        "選擇資料夾並為 Unity 匯出 FBX。\n勾選「是角色」: 匯出一個包含骨架、網格和動畫的檔案。\n不勾選: 按 Static / Dynamic / Prefab 分類匯出",
+    ),
+    "không tìm thấy channel Ucupaint '{}'": (
+        "Ucupaint channel '{}' not found",
+        "Ucupaintチャンネル '{}' が見つかりません",
+        "Ucupaint 채널 '{}'을(를) 찾을 수 없음",
+        "找不到 Ucupaint 通道 '{}'",
+        "找不到 Ucupaint 通道 '{}'",
+    ),
+    "channel Ucupaint '{}' chưa bake": (
+        "Ucupaint channel '{}' is not baked",
+        "Ucupaintチャンネル '{}' がベイクされていません",
+        "Ucupaint 채널 '{}'이(가) 베이크되지 않음",
+        "Ucupaint 通道 '{}' 尚未烘焙",
+        "Ucupaint 通道 '{}' 尚未烘焙",
+    ),
+    "không đọc được bake target của '{}'": (
+        "cannot read the bake target of '{}'",
+        "'{}' のベイクターゲットを読み取れません",
+        "'{}'의 베이크 대상을 읽을 수 없음",
+        "无法读取 '{}' 的烘焙目标",
+        "無法讀取 '{}' 的烘焙目標",
+    ),
+    "'{}' nối từ node '{}' (không hỗ trợ)": (
+        "'{}' comes from node '{}' (not supported)",
+        "'{}' はノード '{}' に接続されています (非対応)",
+        "'{}'이(가) 노드 '{}'에 연결됨 (지원 안 함)",
+        "'{}' 连接自节点 '{}' (不支持)",
+        "'{}' 連接自節點 '{}' (不支援)",
+    ),
+    "Mapping {} nối node": (
+        "Mapping {} is linked to a node",
+        "Mapping {} にノードが接続されています",
+        "Mapping {}에 노드가 연결됨",
+        "Mapping {} 已连接节点",
+        "Mapping {} 已連接節點",
+    ),
+    "không dùng node": (
+        "does not use nodes",
+        "ノードを使用していません",
+        "노드를 사용하지 않음",
+        "未使用节点",
+        "未使用節點",
+    ),
+    "không có Material Output": (
+        "no Material Output",
+        "マテリアル出力がありません",
+        "머티리얼 출력이 없음",
+        "没有材质输出节点",
+        "沒有材質輸出節點",
+    ),
+    "Surface không nối từ Principled BSDF": (
+        "Surface is not linked to a Principled BSDF",
+        "SurfaceがプリンシプルBSDFに接続されていません",
+        "Surface가 프린시플드 BSDF에 연결되지 않음",
+        "Surface 未连接原理化 BSDF",
+        "Surface 未連接原理化 BSDF",
+    ),
+    "Base Color không phải ảnh": (
+        "Base Color is not an image",
+        "Base Colorが画像ではありません",
+        "Base Color가 이미지가 아님",
+        "Base Color 不是图像",
+        "Base Color 不是影像",
+    ),
+    "Combine Materials": (
+        "Combine Materials",
+        "マテリアルを結合",
+        "머티리얼 합치기",
+        "合并材质",
+        "合併材質",
+    ),
+    "Gộp material Image/Ucupaint baked -> Principled -> Output của object đang chọn thành atlas Power of 2": (
+        "Combine the image / baked Ucupaint -> Principled -> Output materials of the selected objects into a power of 2 atlas",
+        "選択オブジェクトの、画像/ベイク済みUcupaint -> Principled -> Output のマテリアルを2の累乗サイズのアトラスにまとめます",
+        "선택한 오브젝트의 이미지/베이크된 Ucupaint -> Principled -> Output 머티리얼을 2의 거듭제곱 크기 아틀라스로 합칩니다",
+        "将所选物体的图像/已烘焙 Ucupaint -> Principled -> Output 材质合并为 2 的幂尺寸的图集",
+        "將所選物體的影像/已烘焙 Ucupaint -> Principled -> Output 材質合併為 2 的冪尺寸的圖集",
+    ),
+    "Chưa chọn object mesh nào": (
+        "No mesh object is selected",
+        "メッシュオブジェクトが選択されていません",
+        "선택된 메시 오브젝트가 없습니다",
+        "未选择任何网格物体",
+        "未選擇任何網格物體",
+    ),
+    "Không có material hợp lệ (Image/Ucupaint baked -> Principled -> Output)": (
+        "No valid material (image / baked Ucupaint -> Principled -> Output)",
+        "有効なマテリアルがありません (画像/ベイク済みUcupaint -> Principled -> Output)",
+        "유효한 머티리얼이 없습니다 (이미지/베이크된 Ucupaint -> Principled -> Output)",
+        "没有有效材质 (图像/已烘焙 Ucupaint -> Principled -> Output)",
+        "沒有有效材質 (影像/已烘焙 Ucupaint -> Principled -> Output)",
+    ),
+    "Mọi material hợp lệ đều có texture lặp, không có gì để gộp (xem danh sách trên panel)": (
+        "Every valid material has a tiling texture, so there is nothing to combine (see the list in the panel)",
+        "有効なマテリアルはすべて繰り返しテクスチャのため、結合するものがありません (パネルの一覧を参照)",
+        "유효한 머티리얼이 모두 반복 텍스처라 합칠 것이 없습니다 (패널의 목록 참고)",
+        "所有有效材质都带重复纹理，没有可合并的内容 (见面板列表)",
+        "所有有效材質都帶重複紋理，沒有可合併的內容 (見面板列表)",
+    ),
+    "Chưa nhập tên file atlas": (
+        "Enter an atlas file name",
+        "アトラスのファイル名を入力してください",
+        "아틀라스 파일 이름을 입력하세요",
+        "请输入图集文件名",
+        "請輸入圖集檔名",
+    ),
+    "Thư mục lưu atlas không tồn tại: {}": (
+        "The atlas folder does not exist: {}",
+        "アトラスの保存フォルダーがありません: {}",
+        "아틀라스 저장 폴더가 없습니다: {}",
+        "图集保存文件夹不存在: {}",
+        "圖集儲存資料夾不存在: {}",
+    ),
+    "{}: không có UV map, bỏ qua object": (
+        "{}: no UV map, object skipped",
+        "{}: UVマップがないためスキップしました",
+        "{}: UV 맵이 없어 건너뜀",
+        "{}: 没有 UV 贴图，已跳过",
+        "{}: 沒有 UV 貼圖，已跳過",
+    ),
+    "ảnh Base Color không có dữ liệu (mất file?)": (
+        "the Base Color image has no data (missing file?)",
+        "Base Colorの画像にデータがありません (ファイル紛失?)",
+        "Base Color 이미지에 데이터가 없음 (파일 누락?)",
+        "Base Color 图像没有数据 (文件丢失?)",
+        "Base Color 影像沒有資料 (檔案丟失?)",
+    ),
+    "Không có material hợp lệ để gộp ({} material có texture lặp)": (
+        "No valid material to combine ({} have tiling textures)",
+        "結合できるマテリアルがありません ({}個は繰り返しテクスチャ)",
+        "합칠 수 있는 머티리얼이 없습니다 ({}개는 반복 텍스처)",
+        "没有可合并的有效材质 ({} 个带重复纹理)",
+        "沒有可合併的有效材質 ({} 個帶重複紋理)",
+    ),
+    "Không xếp vừa trong atlas {0}x{0}, hãy tăng Max Atlas Size": (
+        "Does not fit in a {0}x{0} atlas, raise Max Atlas Size",
+        "{0}x{0}のアトラスに収まりません。最大アトラスサイズを上げてください",
+        "{0}x{0} 아틀라스에 들어가지 않습니다. 최대 아틀라스 크기를 늘리세요",
+        "无法放入 {0}x{0} 图集，请增大最大图集尺寸",
+        "無法放入 {0}x{0} 圖集，請增大最大圖集尺寸",
+    ),
+    "{} UV nằm ngoài 0..1 -> sẽ lấn sang ô khác trong atlas": (
+        "{} UVs are outside 0..1 -> they will spill into other atlas tiles",
+        "{}個のUVが0..1の外にあり、アトラスの他のタイルにはみ出します",
+        "UV {}개가 0..1 밖에 있어 아틀라스의 다른 칸을 침범합니다",
+        "{} 个 UV 超出 0..1 -> 会侵入图集的其他区块",
+        "{} 個 UV 超出 0..1 -> 會侵入圖集的其他區塊",
+    ),
+    "[GE Material Combiner] Bỏ qua:": (
+        "[GE Material Combiner] Skipped:",
+        "[GE Material Combiner] スキップ:",
+        "[GE Material Combiner] 건너뜀:",
+        "[GE Material Combiner] 已跳过:",
+        "[GE Material Combiner] 已跳過:",
+    ),
+    "[GE Material Combiner] Texture lặp, không gộp:": (
+        "[GE Material Combiner] Tiling texture, not combined:",
+        "[GE Material Combiner] 繰り返しテクスチャ、結合なし:",
+        "[GE Material Combiner] 반복 텍스처, 합치지 않음:",
+        "[GE Material Combiner] 重复纹理，未合并:",
+        "[GE Material Combiner] 重複紋理，未合併:",
+    ),
+    "[GE Material Combiner] Cảnh báo:": (
+        "[GE Material Combiner] Warning:",
+        "[GE Material Combiner] 警告:",
+        "[GE Material Combiner] 경고:",
+        "[GE Material Combiner] 警告:",
+        "[GE Material Combiner] 警告:",
+    ),
+    "Gộp {} material -> {}.png ({}x{})": (
+        "Combined {} materials -> {}.png ({}x{})",
+        "{}個のマテリアルを結合 -> {}.png ({}x{})",
+        "머티리얼 {}개를 합침 -> {}.png ({}x{})",
+        "已合并 {} 个材质 -> {}.png ({}x{})",
+        "已合併 {} 個材質 -> {}.png ({}x{})",
+    ),
+    " | Atlas có alpha: {} ô trong suốt": (
+        " | Atlas has alpha: {} transparent tiles",
+        " | アルファあり: 透明タイル{}個",
+        " | 알파 있음: 투명 칸 {}개",
+        " | 图集含 Alpha: {} 个透明区块",
+        " | 圖集含 Alpha: {} 個透明區塊",
+    ),
+    " | Không gộp {} material texture lặp": (
+        " | {} tiling materials not combined",
+        " | 繰り返しテクスチャ{}個は結合なし",
+        " | 반복 텍스처 {}개는 합치지 않음",
+        " | {} 个重复纹理材质未合并",
+        " | {} 個重複紋理材質未合併",
+    ),
+    " | Bỏ qua {} material": (
+        " | {} materials skipped",
+        " | {}個のマテリアルをスキップ",
+        " | 머티리얼 {}개 건너뜀",
+        " | 跳过 {} 个材质",
+        " | 跳過 {} 個材質",
+    ),
+    " | {} cảnh báo (xem System Console)": (
+        " | {} warnings (see the System Console)",
+        " | 警告{}件 (システムコンソールを参照)",
+        " | 경고 {}개 (시스템 콘솔 참고)",
+        " | {} 条警告 (见系统控制台)",
+        " | {} 個警告 (見系統控制台)",
+    ),
+    "Detect All": (
+        "Detect All",
+        "すべて検出",
+        "모두 찾기",
+        "检测全部",
+        "檢測全部",
+    ),
+    "Quét toàn bộ scene, chọn mọi mesh đang hiện có UV và có ít nhất 1 material hợp lệ (Image/Ucupaint baked -> Principled -> Output)": (
+        "Scan the whole scene and select every visible mesh with UVs and at least one valid material (image / baked Ucupaint -> Principled -> Output)",
+        "シーン全体を調べ、UVと有効なマテリアル (画像/ベイク済みUcupaint -> Principled -> Output) を持つ表示中のメッシュをすべて選択します",
+        "씬 전체를 검사해 UV와 유효한 머티리얼(이미지/베이크된 Ucupaint -> Principled -> Output)이 있는 보이는 메시를 모두 선택합니다",
+        "扫描整个场景，选择所有可见、有 UV 且至少有一个有效材质的网格 (图像/已烘焙 Ucupaint -> Principled -> Output)",
+        "掃描整個場景，選擇所有可見、有 UV 且至少有一個有效材質的網格 (影像/已烘焙 Ucupaint -> Principled -> Output)",
+    ),
+    "Không tìm thấy object nào có material hợp lệ": (
+        "No object with a valid material was found",
+        "有効なマテリアルを持つオブジェクトが見つかりません",
+        "유효한 머티리얼이 있는 오브젝트를 찾지 못했습니다",
+        "未找到带有效材质的物体",
+        "未找到帶有效材質的物體",
+    ),
+    "Đã chọn {} object có material hợp lệ | {} material texture lặp sẽ không gộp": (
+        "Selected {} objects with valid materials | {} tiling materials will not be combined",
+        "有効なマテリアルのオブジェクトを{}個選択 | 繰り返しテクスチャ{}個は結合されません",
+        "유효한 머티리얼이 있는 오브젝트 {}개 선택 | 반복 텍스처 {}개는 합치지 않습니다",
+        "已选择 {} 个带有效材质的物体 | {} 个重复纹理材质不会合并",
+        "已選擇 {} 個帶有效材質的物體 | {} 個重複紋理材質不會合併",
+    ),
+    "Kiểm tra texture lặp": (
+        "Check Tiling Textures",
+        "繰り返しテクスチャを確認",
+        "반복 텍스처 확인",
+        "检查重复纹理",
+        "檢查重複紋理",
+    ),
+    "Tìm material có texture lặp (UV trải qua hơn 1 ô 0..1, hoặc node Mapping khác mặc định) trên các object đang chọn. Combine cũng tự kiểm tra lại": (
+        "Find materials with tiling textures (UVs spanning more than one 0..1 tile, or a changed Mapping node) on the selected objects. Combine also checks again",
+        "選択オブジェクトから、繰り返しテクスチャのマテリアル (UVが0..1の1タイルを超える、またはMappingノードが初期値でない) を探します。結合時にも自動で確認します",
+        "선택한 오브젝트에서 반복 텍스처 머티리얼(UV가 0..1 한 칸을 넘거나 Mapping 노드가 기본값이 아닌 것)을 찾습니다. 합칠 때도 다시 확인합니다",
+        "在所选物体上查找带重复纹理的材质 (UV 跨越多个 0..1 区块，或 Mapping 节点不是默认值)。合并时也会重新检查",
+        "在所選物體上尋找帶重複紋理的材質 (UV 跨越多個 0..1 區塊，或 Mapping 節點不是預設值)。合併時也會重新檢查",
+    ),
+    "{} material có texture lặp": (
+        "{} materials with tiling textures",
+        "繰り返しテクスチャのマテリアル: {}個",
+        "반복 텍스처 머티리얼 {}개",
+        "{} 个材质带重复纹理",
+        "{} 個材質帶重複紋理",
+    ),
+    "Chọn các object làm material này bị tính là texture lặp": (
+        "Select the objects that make this material count as tiling",
+        "このマテリアルが繰り返しと判定された原因のオブジェクトを選択します",
+        "이 머티리얼이 반복 텍스처로 판정된 원인 오브젝트를 선택합니다",
+        "选择导致此材质被判定为重复纹理的物体",
+        "選擇導致此材質被判定為重複紋理的物體",
+    ),
+    "Không chọn được: object đang ẩn hoặc đã xóa/đổi tên": (
+        "Cannot select: the objects are hidden, deleted or renamed",
+        "選択できません: オブジェクトが非表示、削除済み、または名前が変わっています",
+        "선택할 수 없음: 오브젝트가 숨겨졌거나 삭제 또는 이름이 바뀌었습니다",
+        "无法选择: 物体已隐藏、删除或重命名",
+        "無法選擇: 物體已隱藏、刪除或重新命名",
+    ),
+    "Đánh dấu / bỏ đánh dấu 2 mặt cho các object đang chọn (dùng cho nút Split Two-Sided)": (
+        "Mark / unmark the selected objects as two-sided (used by Split Two-Sided)",
+        "選択オブジェクトに両面マークを付ける/外す (「両面を分離」で使用)",
+        "선택한 오브젝트에 양면 표시를 하거나 해제합니다 ('양면 분리'에서 사용)",
+        "将所选物体标记/取消标记为双面 (用于“拆分双面”按钮)",
+        "將所選物體標記/取消標記為雙面 (用於「拆分雙面」按鈕)",
+    ),
+    "{} {} object": (
+        "{}: {} objects",
+        "{}: オブジェクト{}個",
+        "{}: 오브젝트 {}개",
+        "{}: {} 个物体",
+        "{}: {} 個物體",
+    ),
+    "Đánh dấu 2 mặt": (
+        "Marked two-sided",
+        "両面マーク",
+        "양면 표시",
+        "已标记双面",
+        "已標記雙面",
+    ),
+    "Bỏ đánh dấu": (
+        "Unmarked",
+        "マーク解除",
+        "표시 해제",
+        "已取消标记",
+        "已取消標記",
+    ),
+    "Split Two-Sided": (
+        "Split Two-Sided",
+        "両面を分離",
+        "양면 분리",
+        "拆分双面",
+        "拆分雙面",
+    ),
+    "Sau khi Combine: object được đánh dấu 2 mặt sẽ dùng bản '<atlas>_TwoSided' (chung texture với atlas, tắt Backface Culling). Object còn lại dùng atlas 1 mặt": (
+        "After combining: objects marked two-sided use '<atlas>_TwoSided' (same textures, Backface Culling off). The others use the one-sided atlas",
+        "結合後: 両面マークのオブジェクトは '<atlas>_TwoSided' (テクスチャは共通、裏面非表示オフ) を使います。他は片面のアトラスを使います",
+        "합친 후: 양면 표시된 오브젝트는 '<atlas>_TwoSided'(같은 텍스처, 뒷면 제거 꺼짐)를 사용합니다. 나머지는 단면 아틀라스를 사용합니다",
+        "合并之后: 标记为双面的物体使用 '<atlas>_TwoSided' (与图集共用纹理，关闭背面剔除)。其余物体使用单面图集",
+        "合併之後: 標記為雙面的物體使用 '<atlas>_TwoSided' (與圖集共用紋理，關閉背面剔除)。其餘物體使用單面圖集",
+    ),
+    "Đã tách sẵn rồi ({} slot), không có gì cần đổi": (
+        "Already split ({} slots), nothing to change",
+        "すでに分離済みです ({}スロット)。変更はありません",
+        "이미 분리되어 있습니다 (슬롯 {}개). 바꿀 것이 없습니다",
+        "已经拆分 ({} 个槽)，无需更改",
+        "已經拆分 ({} 個槽)，無需更改",
+    ),
+    "Không có object 2 mặt nào đang dùng material atlas (đã Combine chưa?)": (
+        "No two-sided object uses an atlas material (combined yet?)",
+        "アトラスマテリアルを使う両面オブジェクトがありません (結合しましたか?)",
+        "아틀라스 머티리얼을 쓰는 양면 오브젝트가 없습니다 (합치기를 했나요?)",
+        "没有双面物体使用图集材质 (是否已合并?)",
+        "沒有雙面物體使用圖集材質 (是否已合併?)",
+    ),
+    "Đổi {} slot | Material 2 mặt: {}": (
+        "Changed {} slots | Two-sided material: {}",
+        "{}スロットを変更 | 両面マテリアル: {}",
+        "슬롯 {}개 변경 | 양면 머티리얼: {}",
+        "已更改 {} 个槽 | 双面材质: {}",
+        "已更改 {} 個槽 | 雙面材質: {}",
+    ),
+    "không": (
+        "none",
+        "なし",
+        "없음",
+        "无",
+        "無",
+    ),
+    "Kiểm tra obj thiếu mat": (
+        "Check Missing Materials",
+        "マテリアルなしを確認",
+        "머티리얼 없는 오브젝트 확인",
+        "检查缺失材质",
+        "檢查缺失材質",
+    ),
+    "Tìm mesh chưa có material (không có slot hoặc mọi slot đều trống). Đang chọn mesh thì chỉ kiểm tra các mesh đó, không chọn gì thì kiểm tra cả view layer": (
+        "Find meshes without a material (no slot, or only empty slots). Checks the selected meshes, or the whole view layer when nothing is selected",
+        "マテリアルのないメッシュ (スロットなし、または全スロットが空) を探します。選択中のメッシュだけ、何も選択していなければビューレイヤー全体を調べます",
+        "머티리얼이 없는 메시(슬롯이 없거나 모두 빈 것)를 찾습니다. 선택한 메시만 확인하고, 선택이 없으면 뷰 레이어 전체를 확인합니다",
+        "查找没有材质的网格 (没有槽或所有槽为空)。有选择时只检查所选网格，未选择时检查整个视图层",
+        "尋找沒有材質的網格 (沒有槽或所有槽為空)。有選擇時只檢查所選網格，未選擇時檢查整個視圖層",
+    ),
+    "{} / {} mesh {} chưa có mat": (
+        "{} / {} meshes {} have no material",
+        "{} / {} 個のメッシュ ({}) にマテリアルがありません",
+        "메시 {} / {}개({})에 머티리얼이 없습니다",
+        "{} / {} 个网格{}没有材质",
+        "{} / {} 個網格{}沒有材質",
+    ),
+    "đang chọn": (
+        "selected",
+        "選択中",
+        "선택됨",
+        "(所选)",
+        "(所選)",
+    ),
+    "trong view layer": (
+        "in the view layer",
+        "ビューレイヤー内",
+        "뷰 레이어 전체",
+        "(视图层中)",
+        "(視圖層中)",
+    ),
+    "Chọn tất cả": (
+        "Select All",
+        "すべて選択",
+        "모두 선택",
+        "全部选择",
+        "全部選擇",
+    ),
+    "Chọn object thiếu mat trong viewport (object đang ẩn không chọn được)": (
+        "Select the objects without a material in the viewport (hidden objects cannot be selected)",
+        "マテリアルのないオブジェクトをビューポートで選択します (非表示のものは選択できません)",
+        "머티리얼이 없는 오브젝트를 뷰포트에서 선택합니다 (숨겨진 오브젝트는 선택할 수 없음)",
+        "在视图中选择缺少材质的物体 (隐藏的物体无法选择)",
+        "在視圖中選擇缺少材質的物體 (隱藏的物體無法選擇)",
+    ),
+    "Không chọn được: object đang ẩn, đã xóa/đổi tên hoặc đã có mat": (
+        "Cannot select: the objects are hidden, deleted, renamed or already have a material",
+        "選択できません: 非表示、削除済み、名前変更、またはすでにマテリアルがあります",
+        "선택할 수 없음: 숨김, 삭제, 이름 변경 또는 이미 머티리얼이 있습니다",
+        "无法选择: 物体已隐藏、删除、重命名或已有材质",
+        "無法選擇: 物體已隱藏、刪除、重新命名或已有材質",
+    ),
+    "Đã chọn {} object ({} đang ẩn)": (
+        "Selected {} objects ({} hidden)",
+        "{}個のオブジェクトを選択 ({}個は非表示)",
+        "오브젝트 {}개 선택 ({}개 숨김)",
+        "已选择 {} 个物体 ({} 个隐藏)",
+        "已選擇 {} 個物體 ({} 個隱藏)",
+    ),
+    "Gán mat": (
+        "Assign Material",
+        "マテリアルを割り当て",
+        "머티리얼 지정",
+        "指定材质",
+        "指定材質",
+    ),
+    "Gán material đã chọn cho mọi object trong danh sách thiếu mat": (
+        "Assign the chosen material to every object in the missing list",
+        "選んだマテリアルを、一覧のすべてのオブジェクトに割り当てます",
+        "고른 머티리얼을 목록의 모든 오브젝트에 지정합니다",
+        "将所选材质指定给缺失列表中的所有物体",
+        "將所選材質指定給缺失列表中的所有物體",
+    ),
+    "Đã gán '{}' cho {} object, còn {} object không sửa được (link từ file khác)": (
+        "Assigned '{}' to {} objects, {} could not be changed (linked from another file)",
+        "'{}' を{}個に割り当てました。{}個は変更できません (他ファイルからリンク)",
+        "'{}'을(를) 오브젝트 {}개에 지정, {}개는 수정할 수 없음 (다른 파일에서 링크됨)",
+        "已将 '{}' 指定给 {} 个物体，{} 个无法修改 (链接自其他文件)",
+        "已將 '{}' 指定給 {} 個物體，{} 個無法修改 (連結自其他檔案)",
+    ),
+    "Đã gán '{}' cho {} object": (
+        "Assigned '{}' to {} objects",
+        "'{}' を{}個のオブジェクトに割り当てました",
+        "'{}'을(를) 오브젝트 {}개에 지정했습니다",
+        "已将 '{}' 指定给 {} 个物体",
+        "已將 '{}' 指定給 {} 個物體",
+    ),
+    "Chọn thư mục ghi file FBX (mở sẵn tại thư mục đã chọn, hoặc thư mục chứa file .blend)": (
+        "Choose the folder for the FBX files (opens at the chosen folder, or next to the .blend file)",
+        "FBXの保存フォルダーを選びます (選択済みのフォルダー、または.blendのあるフォルダーで開きます)",
+        "FBX 파일을 저장할 폴더를 고릅니다 (선택한 폴더나 .blend가 있는 폴더에서 열림)",
+        "选择 FBX 文件的保存文件夹 (默认打开已选文件夹或 .blend 所在文件夹)",
+        "選擇 FBX 檔案的儲存資料夾 (預設開啟已選資料夾或 .blend 所在資料夾)",
+    ),
+    "Đổi thư mục xuất": (
+        "Change Export Folder",
+        "出力フォルダーを変更",
+        "내보내기 폴더 변경",
+        "更改导出文件夹",
+        "更改匯出資料夾",
+    ),
+    "Đổi thư mục của mọi Collection Exporter FBX trong file này. Giữ nguyên tên file và các thiết lập khác, không tự xuất": (
+        "Change the folder of every FBX collection exporter in this file. File names and other settings stay the same, and nothing is exported",
+        "このファイルにあるすべてのFBXコレクションエクスポーターのフォルダーを変更します。ファイル名や他の設定は変わらず、書き出しもしません",
+        "이 파일의 모든 FBX 컬렉션 익스포터의 폴더를 바꿉니다. 파일 이름과 다른 설정은 그대로이며 내보내기는 하지 않습니다",
+        "更改此文件中所有 FBX 集合导出器的文件夹。文件名和其他设置保持不变，不会自动导出",
+        "更改此檔案中所有 FBX 集合匯出器的資料夾。檔名和其他設定保持不變，不會自動匯出",
+    ),
+    "Chưa chọn thư mục xuất và file này chưa Combine (không có thư mục atlas)": (
+        "No export folder is set and this file has not been combined (no atlas folder)",
+        "出力フォルダーが未設定で、このファイルはまだ結合していません (アトラスのフォルダーなし)",
+        "내보내기 폴더가 없고 이 파일은 아직 합치지 않았습니다 (아틀라스 폴더 없음)",
+        "未选择导出文件夹，且此文件尚未合并 (没有图集文件夹)",
+        "未選擇匯出資料夾，且此檔案尚未合併 (沒有圖集資料夾)",
+    ),
+    "Thư mục không tồn tại: {}": (
+        "The folder does not exist: {}",
+        "フォルダーがありません: {}",
+        "폴더가 없습니다: {}",
+        "文件夹不存在: {}",
+        "資料夾不存在: {}",
+    ),
+    "File này không có Collection Exporter FBX nào": (
+        "This file has no FBX collection exporter",
+        "このファイルにFBXコレクションエクスポーターはありません",
+        "이 파일에는 FBX 컬렉션 익스포터가 없습니다",
+        "此文件没有 FBX 集合导出器",
+        "此檔案沒有 FBX 集合匯出器",
+    ),
+    "Có 2 bộ xuất trùng tên file, hãy đổi tên trước để không ghi đè nhau": (
+        "Two exporters share a file name, rename one first so they do not overwrite each other",
+        "同じファイル名のエクスポーターが2つあります。上書きを防ぐため先に名前を変えてください",
+        "파일 이름이 같은 익스포터가 2개 있습니다. 서로 덮어쓰지 않도록 먼저 이름을 바꾸세요",
+        "有两个导出器文件名相同，请先重命名以免互相覆盖",
+        "有兩個匯出器檔名相同，請先重新命名以免互相覆蓋",
+    ),
+    "Đã đổi {} bộ xuất FBX sang {}": (
+        "Moved {} FBX exporters to {}",
+        "{}個のFBXエクスポーターを {} に変更しました",
+        "FBX 익스포터 {}개를 {}(으)로 변경했습니다",
+        "已将 {} 个 FBX 导出器改到 {}",
+        "已將 {} 個 FBX 匯出器改到 {}",
+    ),
+    "Đánh dấu các object đang chọn là Static / Dynamic / Prefab và chuyển vào collection cùng tên. Object con chưa có phân loại riêng đi theo cha. Bỏ phân loại = trả về collection cũ": (
+        "Sort the selected objects as Static / Dynamic / Prefab and move them to the collection of the same name. Children without their own sorting follow the parent. Clear Sorting puts them back in their old collection",
+        "選択オブジェクトをStatic / Dynamic / Prefabに分類し、同名のコレクションに移します。個別の分類がない子は親に従います。「分類を解除」で元のコレクションに戻ります",
+        "선택한 오브젝트를 Static / Dynamic / Prefab으로 분류하고 같은 이름의 컬렉션으로 옮깁니다. 따로 분류하지 않은 자식은 부모를 따릅니다. 분류 해제는 원래 컬렉션으로 되돌립니다",
+        "将所选物体标记为 Static / Dynamic / Prefab 并移到同名集合。没有单独分类的子物体跟随父级。取消分类会将其放回原集合",
+        "將所選物體標記為 Static / Dynamic / Prefab 並移到同名集合。沒有單獨分類的子物體跟隨父級。取消分類會將其放回原集合",
+    ),
+    "Bỏ phân loại {} object, trả về collection cũ {} object": (
+        "Cleared sorting on {} objects, {} moved back to their old collection",
+        "{}個の分類を解除し、{}個を元のコレクションに戻しました",
+        "오브젝트 {}개의 분류를 해제하고 {}개를 원래 컬렉션으로 되돌렸습니다",
+        "已取消 {} 个物体的分类，{} 个已放回原集合",
+        "已取消 {} 個物體的分類，{} 個已放回原集合",
+    ),
+    "Mark {} {} object (+{} object con) -> collection '{}'": (
+        "Marked {}: {} objects (+{} children) -> collection '{}'",
+        "{} に分類: {}個 (+子{}個) -> コレクション '{}'",
+        "{}(으)로 분류: 오브젝트 {}개 (+자식 {}개) -> 컬렉션 '{}'",
+        "已标记 {}: {} 个物体 (+{} 个子物体) -> 集合 '{}'",
+        "已標記 {}: {} 個物體 (+{} 個子物體) -> 集合 '{}'",
+    ),
+    "Chọn mọi object thuộc phân loại này (tính cả object con đi theo cha, bỏ qua object đang ẩn)": (
+        "Select every object of this kind (including children that follow a parent, skipping hidden objects)",
+        "この分類のオブジェクトをすべて選択します (親に従う子を含み、非表示は除く)",
+        "이 분류의 오브젝트를 모두 선택합니다 (부모를 따르는 자식 포함, 숨겨진 것은 제외)",
+        "选择此分类的所有物体 (包括跟随父级的子物体，跳过隐藏物体)",
+        "選擇此分類的所有物體 (包括跟隨父級的子物體，跳過隱藏物體)",
+    ),
+    "Không có object {} nào đang hiện": (
+        "No visible {} object",
+        "表示中の {} オブジェクトがありません",
+        "보이는 {} 오브젝트가 없습니다",
+        "没有可见的 {} 物体",
+        "沒有可見的 {} 物體",
+    ),
+    "Xuất FBX theo phân loại": (
+        "Export Sorted FBX",
+        "分類ごとにFBX出力",
+        "분류별 FBX 내보내기",
+        "按分类导出 FBX",
+        "按分類匯出 FBX",
+    ),
+    "Static -> '<tên> Static.fbx', Dynamic -> '<tên> Dynamic.fbx', mỗi Prefab (kèm object con) -> Prefab/<tên món>.fbx với origin ở giữa đáy. Ghi đè file cũ, không sửa object trong scene": (
+        "Static -> '<name> Static.fbx', Dynamic -> '<name> Dynamic.fbx', each Prefab (with its children) -> Prefab/<item name>.fbx with its origin at the bottom center. Overwrites old files, does not change the scene",
+        "Static -> '<名前> Static.fbx'、Dynamic -> '<名前> Dynamic.fbx'、Prefabは子も含めて1つずつ Prefab/<アイテム名>.fbx (原点は底面中央)。古いファイルは上書きし、シーンは変更しません",
+        "Static -> '<이름> Static.fbx', Dynamic -> '<이름> Dynamic.fbx', 각 Prefab(자식 포함) -> Prefab/<아이템 이름>.fbx (원점은 바닥 중앙). 기존 파일을 덮어쓰며 씬의 오브젝트는 바꾸지 않습니다",
+        "Static -> '<名称> Static.fbx'，Dynamic -> '<名称> Dynamic.fbx'，每个 Prefab (含子物体) -> Prefab/<物件名>.fbx，原点在底部中心。覆盖旧文件，不修改场景中的物体",
+        "Static -> '<名稱> Static.fbx'，Dynamic -> '<名稱> Dynamic.fbx'，每個 Prefab (含子物體) -> Prefab/<物件名>.fbx，原點在底部中心。覆蓋舊檔案，不修改場景中的物體",
+    ),
+    "Chưa chọn thư mục xuất (và file chưa Combine nên không có thư mục atlas)": (
+        "No export folder is set (and no atlas folder, because this file has not been combined)",
+        "出力フォルダーが未設定です (未結合のためアトラスのフォルダーもありません)",
+        "내보내기 폴더가 없습니다 (합치기 전이라 아틀라스 폴더도 없음)",
+        "未选择导出文件夹 (且文件未合并，没有图集文件夹)",
+        "未選擇匯出資料夾 (且檔案未合併，沒有圖集資料夾)",
+    ),
+    "Chưa có object nào được phân loại Static / Dynamic / Prefab": (
+        "No object is sorted as Static / Dynamic / Prefab yet",
+        "Static / Dynamic / Prefabに分類されたオブジェクトがありません",
+        "Static / Dynamic / Prefab으로 분류된 오브젝트가 없습니다",
+        "还没有物体被分类为 Static / Dynamic / Prefab",
+        "還沒有物體被分類為 Static / Dynamic / Prefab",
+    ),
+    "Có Prefab trùng tên file, file sau sẽ đè file trước": (
+        "Some Prefabs share a file name, later files overwrite earlier ones",
+        "ファイル名が同じPrefabがあり、後のファイルが前のものを上書きします",
+        "파일 이름이 같은 Prefab이 있어 나중 파일이 앞 파일을 덮어씁니다",
+        "有 Prefab 文件名重复，后面的文件会覆盖前面的",
+        "有 Prefab 檔名重複，後面的檔案會覆蓋前面的",
+    ),
+    "Xuất vào {}: Static {} obj, Dynamic {} obj, Prefab {} file": (
+        "Exported to {}: Static {} obj, Dynamic {} obj, Prefab {} files",
+        "{} に出力: Static {}個、Dynamic {}個、Prefab {}ファイル",
+        "{}(으)로 내보냄: Static {}개, Dynamic {}개, Prefab 파일 {}개",
+        "已导出到 {}: Static {} 个，Dynamic {} 个，Prefab {} 个文件",
+        "已匯出到 {}: Static {} 個，Dynamic {} 個，Prefab {} 個檔案",
+    ),
+    " | Chưa có material atlas nào (chưa Combine?)": (
+        " | No atlas material yet (not combined?)",
+        " | アトラスマテリアルがありません (未結合?)",
+        " | 아틀라스 머티리얼이 없습니다 (아직 안 합쳤나요?)",
+        " | 还没有图集材质 (尚未合并?)",
+        " | 還沒有圖集材質 (尚未合併?)",
+    ),
+    "Nhân vật gốc": (
+        "Original Character",
+        "元キャラクター",
+        "원본 캐릭터",
+        "角色原件",
+        "角色原件",
+    ),
+    "Giữ": (
+        "Keep",
+        "残す",
+        "유지",
+        "保留",
+        "保留",
+    ),
+    "Apply vào mesh, vẫn còn shape key (riêng Armature được giữ nguyên để rig chạy)": (
+        "Apply it to the mesh and keep the shape keys (an Armature stays a modifier so the rig works)",
+        "シェイプキーを残したままメッシュに適用します (アーマチュアだけはリグ用にそのまま残します)",
+        "셰이프 키를 유지한 채 메시에 적용합니다 (아마튜어는 리그가 작동하도록 그대로 둡니다)",
+        "应用到网格并保留形态键 (骨架修改器保持不变，使绑定可用)",
+        "套用到網格並保留形態鍵 (骨架修改器保持不變，使綁定可用)",
+    ),
+    "Bỏ": (
+        "Drop",
+        "外す",
+        "제거",
+        "去除",
+        "去除",
+    ),
+    "Xóa modifier, không apply": (
+        "Delete the modifier without applying it",
+        "適用せずにモディファイアーを削除します",
+        "적용하지 않고 모디파이어를 삭제합니다",
+        "删除修改器，不应用",
+        "刪除修改器，不套用",
+    ),
+    "Quét modifier": (
+        "Scan Modifiers",
+        "モディファイアーをスキャン",
+        "모디파이어 스캔",
+        "扫描修改器",
+        "掃描修改器",
+    ),
+    "Liệt kê modifier đang bật (viewport hoặc render) trên các object đang chọn, modifier của body đứng trước": (
+        "List the enabled modifiers (viewport or render) of the selected objects, the body's first",
+        "選択オブジェクトの有効なモディファイアー (ビューポートまたはレンダー) を、ボディのものから順に一覧にします",
+        "선택한 오브젝트에서 켜져 있는 모디파이어(뷰포트 또는 렌더)를 바디의 것부터 나열합니다",
+        "列出所选物体上启用的修改器 (视图或渲染)，身体的修改器排在最前",
+        "列出所選物體上啟用的修改器 (視圖或渲染)，身體的修改器排在最前",
+    ),
+    "Các object đang chọn không có modifier nào đang bật": (
+        "The selected objects have no enabled modifier",
+        "選択オブジェクトに有効なモディファイアーがありません",
+        "선택한 오브젝트에 켜져 있는 모디파이어가 없습니다",
+        "所选物体没有启用的修改器",
+        "所選物體沒有啟用的修改器",
+    ),
+    "Chuẩn: {}. {} modifier trên {} object": (
+        "Reference: {}. {} modifiers on {} objects",
+        "基準: {}。モディファイアー{}個、オブジェクト{}個",
+        "기준: {}. 모디파이어 {}개, 오브젝트 {}개",
+        "基准: {}。{} 个修改器，{} 个物体",
+        "基準: {}。{} 個修改器，{} 個物體",
+    ),
+    "{}: shape key '{}' làm số đỉnh thay đổi sau modifier (thường do Mirror Merge, Weld hoặc Decimate)": (
+        "{}: shape key '{}' changes the vertex count after the modifiers (usually Mirror Merge, Weld or Decimate)",
+        "{}: シェイプキー '{}' でモディファイアー後の頂点数が変わります (多くはMirrorのマージ、Weld、Decimateが原因)",
+        "{}: 셰이프 키 '{}' 때문에 모디파이어 이후 버텍스 수가 달라집니다 (보통 Mirror 병합, Weld, Decimate 때문)",
+        "{}: 形态键 '{}' 使修改器之后的顶点数改变 (通常由 Mirror 合并、Weld 或 Decimate 引起)",
+        "{}: 形態鍵 '{}' 使修改器之後的頂點數改變 (通常由 Mirror 合併、Weld 或 Decimate 引起)",
+    ),
+    "Apply, giữ shape key": (
+        "Apply, Keep Shape Keys",
+        "適用 (シェイプキーを維持)",
+        "적용 (셰이프 키 유지)",
+        "应用并保留形态键",
+        "套用並保留形態鍵",
+    ),
+    "Trên các object đang chọn: apply modifier chọn Giữ (vẫn còn shape key), xóa modifier chọn Bỏ. Armature chọn Giữ vẫn là modifier để rig chạy": (
+        "On the selected objects: apply the modifiers set to Keep (shape keys stay) and delete those set to Drop. An Armature set to Keep stays a modifier so the rig works",
+        "選択オブジェクトに対して、「残す」のモディファイアーを適用 (シェイプキーは維持) し、「外す」のものを削除します。「残す」のアーマチュアはリグ用にモディファイアーのまま残ります",
+        "선택한 오브젝트에서 유지로 둔 모디파이어를 적용하고(셰이프 키 유지), 제거로 둔 것은 삭제합니다. 유지로 둔 아마튜어는 리그가 작동하도록 모디파이어로 남습니다",
+        "对所选物体: 应用选择保留的修改器 (形态键不丢失)，删除选择去除的修改器。选择保留的骨架修改器仍为修改器，使绑定可用",
+        "對所選物體: 套用選擇保留的修改器 (形態鍵不丟失)，刪除選擇去除的修改器。選擇保留的骨架修改器仍為修改器，使綁定可用",
+    ),
+    "{}: modifier '{}' chưa có trong danh sách, hãy Quét lại": (
+        "{}: modifier '{}' is not in the list, scan again",
+        "{}: モディファイアー '{}' が一覧にありません。もう一度スキャンしてください",
+        "{}: 모디파이어 '{}'이(가) 목록에 없습니다. 다시 스캔하세요",
+        "{}: 修改器 '{}' 不在列表中，请重新扫描",
+        "{}: 修改器 '{}' 不在列表中，請重新掃描",
+    ),
+    "Đã apply {} object, giữ {} shape key": (
+        "Applied {} objects, kept {} shape keys",
+        "{}個のオブジェクトに適用、シェイプキー{}個を維持",
+        "오브젝트 {}개에 적용, 셰이프 키 {}개 유지",
+        "已应用 {} 个物体，保留 {} 个形态键",
+        "已套用 {} 個物體，保留 {} 個形態鍵",
+    ),
+    "Xuất FBX nhân vật": (
+        "Export Character FBX",
+        "キャラクターFBXを出力",
+        "캐릭터 FBX 내보내기",
+        "导出角色 FBX",
+        "匯出角色 FBX",
+    ),
+    "Xuất rig, các mesh đang hiện của rig và mọi action ra '<tên>.fbx' (không có đuôi). Ghi đè file cũ, không sửa object trong scene": (
+        "Export the rig, its visible meshes and every action to '<name>.fbx' (no suffix). Overwrites the old file, does not change the scene",
+        "リグ、表示中のメッシュ、すべてのアクションを '<名前>.fbx' (接尾辞なし) に出力します。古いファイルは上書きし、シーンは変更しません",
+        "리그, 보이는 메시, 모든 액션을 '<이름>.fbx'(접미사 없음)로 내보냅니다. 기존 파일을 덮어쓰며 씬의 오브젝트는 바꾸지 않습니다",
+        "将骨架、其可见网格和所有动作导出为 '<名称>.fbx' (无后缀)。覆盖旧文件，不修改场景中的物体",
+        "將骨架、其可見網格和所有動作匯出為 '<名稱>.fbx' (無後綴)。覆蓋舊檔案，不修改場景中的物體",
+    ),
+    "Chưa chọn thư mục xuất, hoặc thư mục không tồn tại: {}": (
+        "No export folder is set, or it does not exist: {}",
+        "出力フォルダーが未設定か、存在しません: {}",
+        "내보내기 폴더가 없거나 존재하지 않습니다: {}",
+        "未选择导出文件夹，或文件夹不存在: {}",
+        "未選擇匯出資料夾，或資料夾不存在: {}",
+    ),
+    "Chưa thấy nhân vật: hãy chọn rig hoặc 1 mesh của nhân vật": (
+        "No character found: select the rig or one character mesh",
+        "キャラクターが見つかりません: リグかキャラのメッシュを1つ選択してください",
+        "캐릭터를 찾지 못했습니다: 리그나 캐릭터 메시 하나를 선택하세요",
+        "未找到角色: 请选择骨架或角色的一个网格",
+        "未找到角色: 請選擇骨架或角色的一個網格",
+    ),
+    "Còn modifier chưa apply ở panel Nhân vật: {}": (
+        "Modifiers not applied yet in the Character panel: {}",
+        "キャラクターパネルで未適用のモディファイアーがあります: {}",
+        "캐릭터 패널에서 아직 적용하지 않은 모디파이어가 있습니다: {}",
+        "角色面板中还有未应用的修改器: {}",
+        "角色面板中還有未套用的修改器: {}",
+    ),
+    "Đã xuất {}: {} + {} mesh": (
+        "Exported {}: {} + {} meshes",
+        "{} を出力: {} + メッシュ{}個",
+        "{} 내보냄: {} + 메시 {}개",
+        "已导出 {}: {} + {} 个网格",
+        "已匯出 {}: {} + {} 個網格",
+    ),
+    "Padding (px)": (
+        "Padding (px)",
+        "余白 (px)",
+        "여백 (px)",
+        "边距 (px)",
+        "邊距 (px)",
+    ),
+    "Viền đệm quanh mỗi ảnh trong atlas, chống lem màu khi game engine tạo mipmap. Ảnh được thu nhỏ một chút để chừa viền, 0 = giữ nguyên pixel": (
+        "Border around each image in the atlas, so colors do not bleed when the game engine builds mipmaps. Images shrink slightly to make room, 0 = keep the pixels as they are",
+        "アトラス内の各画像のまわりの余白です。ゲームエンジンがミップマップを作るときの色にじみを防ぎます。余白の分だけ画像が少し縮みます。0 = ピクセルをそのまま維持",
+        "아틀라스 안 각 이미지 둘레의 여백으로, 게임 엔진이 밉맵을 만들 때 색이 번지는 것을 막습니다. 여백만큼 이미지가 조금 줄어들며 0 = 픽셀 그대로 유지",
+        "图集中每张图像周围的边距，防止游戏引擎生成 mipmap 时串色。图像会略微缩小以留出边距，0 = 保持原像素",
+        "圖集中每張影像周圍的邊距，防止遊戲引擎生成 mipmap 時串色。影像會略微縮小以留出邊距，0 = 保持原像素",
+    ),
+    "Max Atlas Size": (
+        "Max Atlas Size",
+        "最大アトラスサイズ",
+        "최대 아틀라스 크기",
+        "最大图集尺寸",
+        "最大圖集尺寸",
+    ),
+    "Kích thước atlas tối đa (atlas thực tế là Power of 2 nhỏ nhất vừa đủ)": (
+        "Largest atlas size allowed (the actual atlas is the smallest power of 2 that fits)",
+        "アトラスの最大サイズ (実際には収まる最小の2の累乗になります)",
+        "아틀라스의 최대 크기 (실제 아틀라스는 들어맞는 가장 작은 2의 거듭제곱)",
+        "图集的最大尺寸 (实际图集为刚好容纳的最小 2 的幂)",
+        "圖集的最大尺寸 (實際圖集為剛好容納的最小 2 的冪)",
+    ),
+    "Ẩn/hiện danh sách": (
+        "Show/Hide List",
+        "一覧の表示/非表示",
+        "목록 표시/숨기기",
+        "显示/隐藏列表",
+        "顯示/隱藏列表",
+    ),
+    "Ẩn/hiện danh sách material của các object đang chọn": (
+        "Show or hide the materials of the selected objects",
+        "選択オブジェクトのマテリアル一覧を表示/非表示にします",
+        "선택한 오브젝트의 머티리얼 목록을 표시하거나 숨깁니다",
+        "显示或隐藏所选物体的材质列表",
+        "顯示或隱藏所選物體的材質列表",
+    ),
+    "Ẩn/hiện danh sách object thiếu mat": (
+        "Show or hide the objects without a material",
+        "マテリアルのないオブジェクトの一覧を表示/非表示にします",
+        "머티리얼이 없는 오브젝트 목록을 표시하거나 숨깁니다",
+        "显示或隐藏缺少材质的物体列表",
+        "顯示或隱藏缺少材質的物體列表",
+    ),
+    "Ẩn/hiện danh sách material có texture lặp": (
+        "Show or hide the materials with tiling textures",
+        "繰り返しテクスチャのマテリアル一覧を表示/非表示にします",
+        "반복 텍스처 머티리얼 목록을 표시하거나 숨깁니다",
+        "显示或隐藏带重复纹理的材质列表",
+        "顯示或隱藏帶重複紋理的材質列表",
+    ),
+    "Ép gộp": (
+        "Force Combine",
+        "強制結合",
+        "강제 합치기",
+        "强制合并",
+        "強制合併",
+    ),
+    "Vẫn gộp material này vào atlas dù texture lặp (phần UV ngoài 0..1 sẽ lấn sang ô khác)": (
+        "Put this material in the atlas even though its texture tiles (UVs outside 0..1 spill into other tiles)",
+        "繰り返しテクスチャでもアトラスに入れます (0..1の外のUVは他のタイルにはみ出します)",
+        "반복 텍스처라도 아틀라스에 넣습니다 (0..1 밖의 UV는 다른 칸을 침범함)",
+        "即使纹理重复，仍将此材质合并到图集 (0..1 之外的 UV 会侵入其他区块)",
+        "即使紋理重複，仍將此材質合併到圖集 (0..1 之外的 UV 會侵入其他區塊)",
+    ),
+    "Thư mục xuất": (
+        "Export Folder",
+        "出力フォルダー",
+        "내보내기 폴더",
+        "导出文件夹",
+        "匯出資料夾",
+    ),
+    "Thư mục ghi file FBX. Để trống = dùng chung thư mục với atlas": (
+        "Folder for the FBX files. Empty = use the atlas folder",
+        "FBXの保存フォルダー。空欄 = アトラスと同じフォルダー",
+        "FBX 파일을 저장할 폴더. 비워 두면 아틀라스 폴더를 함께 사용",
+        "FBX 文件的保存文件夹。留空 = 与图集使用同一文件夹",
+        "FBX 檔案的儲存資料夾。留空 = 與圖集使用同一資料夾",
+    ),
+    "Material sẽ gán cho các object chưa có mat": (
+        "Material to give to the objects without one",
+        "マテリアルのないオブジェクトに割り当てるマテリアル",
+        "머티리얼이 없는 오브젝트에 지정할 머티리얼",
+        "将指定给缺少材质物体的材质",
+        "將指定給缺少材質物體的材質",
+    ),
+    "Collection chứa object {} (chưa có thì tự tạo khi mark)": (
+        "Collection for {} objects (created when you mark objects if it does not exist)",
+        "{} オブジェクトを入れるコレクション (なければ分類時に自動で作成)",
+        "{} 오브젝트를 담는 컬렉션 (없으면 분류할 때 자동 생성)",
+        "存放 {} 物体的集合 (不存在时会在标记时自动创建)",
+        "存放 {} 物體的集合 (不存在時會在標記時自動建立)",
+    ),
+    "Tên file": (
+        "File Name",
+        "ファイル名",
+        "파일 이름",
+        "文件名",
+        "檔名",
+    ),
+    "Tên gốc của FBX: '<tên> Static.fbx', '<tên> Dynamic.fbx'. Để trống = tên file .blend": (
+        "Base name of the FBX: '<name> Static.fbx', '<name> Dynamic.fbx'. Empty = the .blend file name",
+        "FBXの基本名: '<名前> Static.fbx'、'<名前> Dynamic.fbx'。空欄 = .blendのファイル名",
+        "FBX의 기본 이름: '<이름> Static.fbx', '<이름> Dynamic.fbx'. 비워 두면 .blend 파일 이름",
+        "FBX 的基础名称: '<名称> Static.fbx'、'<名称> Dynamic.fbx'。留空 = .blend 文件名",
+        "FBX 的基礎名稱: '<名稱> Static.fbx'、'<名稱> Dynamic.fbx'。留空 = .blend 檔名",
+    ),
+    "Là nhân vật": (
+        "Is Character",
+        "キャラクター",
+        "캐릭터",
+        "是角色",
+        "是角色",
+    ),
+    "Xuất '<tên>.fbx' gồm rig, mesh và animation, không thêm đuôi Static / Dynamic": (
+        "Export '<name>.fbx' with the rig, meshes and animation, without a Static / Dynamic suffix",
+        "リグ、メッシュ、アニメーションを '<名前>.fbx' に出力し、Static / Dynamicは付けません",
+        "리그, 메시, 애니메이션을 '<이름>.fbx'로 내보내며 Static / Dynamic 접미사를 붙이지 않습니다",
+        "导出 '<名称>.fbx'，包含骨架、网格和动画，不加 Static / Dynamic 后缀",
+        "匯出 '<名稱>.fbx'，包含骨架、網格和動畫，不加 Static / Dynamic 後綴",
+    ),
+    "Object lấy làm chuẩn khi quét modifier. Để trống = tự tìm trong các object đang chọn (tên có 'body', nhiều modifier nhất)": (
+        "Reference object when scanning modifiers. Empty = found among the selected objects (name contains 'body', most modifiers)",
+        "モディファイアーをスキャンするときの基準オブジェクト。空欄 = 選択中から自動検出 (名前に 'body' を含み、モディファイアーが最多)",
+        "모디파이어를 스캔할 때 기준이 되는 오브젝트. 비워 두면 선택한 오브젝트에서 자동으로 찾음 (이름에 'body' 포함, 모디파이어가 가장 많은 것)",
+        "扫描修改器时作为基准的物体。留空 = 在所选物体中自动查找 (名称含 'body'，修改器最多)",
+        "掃描修改器時作為基準的物體。留空 = 在所選物體中自動尋找 (名稱含 'body'，修改器最多)",
+    ),
+    "Cất bản gốc": (
+        "Store Original",
+        "元を保管",
+        "원본 보관",
+        "保存原件",
+        "保留原件",
+    ),
+    "Cất bản sao còn đủ modifier vào collection ẩn '{}'": (
+        "Store a copy with all its modifiers in the hidden collection '{}'",
+        "すべてのモディファイアーを残したコピーを、非表示コレクション '{}' に保管します",
+        "모든 모디파이어가 남아 있는 사본을 숨겨진 컬렉션 '{}'에 보관합니다",
+        "将保留全部修改器的副本存入隐藏集合 '{}'",
+        "將保留全部修改器的副本存入隱藏集合 '{}'",
+    ),
+}
 
 
 # ---------- Register ----------
@@ -2243,57 +3562,58 @@ _classes = (
     GEMC_OT_scan_modifiers,
     GEMC_OT_apply_modifiers,
     GEMC_OT_export_character,
+    GEMC_OT_help,
+    GEMC_PT_language,
     GEMC_PT_panel,
     GEMC_PT_character,
     GEMC_PT_export,
 )
 
 
-def register():
-    for c in _classes:
-        bpy.utils.register_class(c)
+def register_props():
+    # Tên và chú thích dùng T() nên phải đăng ký lại khi đổi ngôn ngữ (xem relocalize).
     bpy.types.Scene.gemc_padding = IntProperty(
-        name="Padding (px)",
+        name=T("Padding (px)"),
         description=(
-            "Viền đệm quanh mỗi ảnh trong atlas, chống lem màu khi game engine tạo mipmap. "
-            "Ảnh được thu nhỏ một chút để chừa viền, 0 = giữ nguyên pixel"
+            T("Viền đệm quanh mỗi ảnh trong atlas, chống lem màu khi game engine tạo mipmap. "
+            "Ảnh được thu nhỏ một chút để chừa viền, 0 = giữ nguyên pixel")
         ),
         default=4,
         min=0,
         max=64,
     )
     bpy.types.Scene.gemc_max_size = EnumProperty(
-        name="Max Atlas Size",
-        description="Kích thước atlas tối đa (atlas thực tế là Power of 2 nhỏ nhất vừa đủ)",
+        name=T("Max Atlas Size"),
+        description=T("Kích thước atlas tối đa (atlas thực tế là Power of 2 nhỏ nhất vừa đủ)"),
         items=[(str(s), str(s), "") for s in (1024, 2048, 4096, 8192, 16384)],
         default="8192",
     )
     bpy.types.Scene.gemc_show_selected = BoolProperty(
-        name="Ẩn/hiện danh sách",
-        description="Ẩn/hiện danh sách material của các object đang chọn",
+        name=T("Ẩn/hiện danh sách"),
+        description=T("Ẩn/hiện danh sách material của các object đang chọn"),
         default=True,
     )
     bpy.types.Scene.gemc_show_missing = BoolProperty(
-        name="Ẩn/hiện danh sách",
-        description="Ẩn/hiện danh sách object thiếu mat",
+        name=T("Ẩn/hiện danh sách"),
+        description=T("Ẩn/hiện danh sách object thiếu mat"),
         default=True,
     )
     # Danh sách material có texture lặp (kết quả lần kiểm tra gần nhất).
     bpy.types.Scene.gemc_tiled = CollectionProperty(type=GEMC_TiledItem)
     bpy.types.Scene.gemc_tiled_checked = BoolProperty()
     bpy.types.Scene.gemc_show_tiled = BoolProperty(
-        name="Ẩn/hiện danh sách",
-        description="Ẩn/hiện danh sách material có texture lặp",
+        name=T("Ẩn/hiện danh sách"),
+        description=T("Ẩn/hiện danh sách material có texture lặp"),
         default=False,
     )
     # Lưu trên chính material nên kiểm tra lại không mất lựa chọn.
     bpy.types.Material.gemc_force_atlas = BoolProperty(
-        name="Ép gộp",
-        description="Vẫn gộp material này vào atlas dù texture lặp (phần UV ngoài 0..1 sẽ lấn sang ô khác)",
+        name=T("Ép gộp"),
+        description=T("Vẫn gộp material này vào atlas dù texture lặp (phần UV ngoài 0..1 sẽ lấn sang ô khác)"),
     )
     bpy.types.Scene.gemc_export_dir = StringProperty(
-        name="Thư mục xuất",
-        description="Thư mục ghi file FBX. Để trống = dùng chung thư mục với atlas",
+        name=T("Thư mục xuất"),
+        description=T("Thư mục ghi file FBX. Để trống = dùng chung thư mục với atlas"),
     )
     bpy.types.Scene.gemc_atlas_dir = StringProperty()  # Combine tự ghi, không hiện trên panel
     # Danh sách object thiếu mat + material dùng để gán.
@@ -2302,30 +3622,30 @@ def register():
     bpy.types.Scene.gemc_missing_checked = BoolProperty()  # đã bấm kiểm tra lần nào chưa
     bpy.types.Scene.gemc_fill_material = PointerProperty(
         name="Mat",
-        description="Material sẽ gán cho các object chưa có mat",
+        description=T("Material sẽ gán cho các object chưa có mat"),
         type=bpy.types.Material,
     )
     # Tên collection của từng phân loại + tên gốc của file FBX khi xuất theo phân loại.
     for role, label, _, prop, default in ROLES:
         setattr(bpy.types.Scene, prop, StringProperty(
             name=label,
-            description="Collection chứa object {} (chưa có thì tự tạo khi mark)".format(label),
+            description=T("Collection chứa object {} (chưa có thì tự tạo khi mark)", label),
             default=default,
         ))
     bpy.types.Scene.geh_export_name = StringProperty(
-        name="Tên file",
-        description="Tên gốc của FBX: '<tên> Static.fbx', '<tên> Dynamic.fbx'. Để trống = tên file .blend",
+        name=T("Tên file"),
+        description=T("Tên gốc của FBX: '<tên> Static.fbx', '<tên> Dynamic.fbx'. Để trống = tên file .blend"),
     )
     bpy.types.Scene.geh_export_character = BoolProperty(
-        name="Là nhân vật",
-        description="Xuất '<tên>.fbx' gồm rig, mesh và animation, không thêm đuôi Static / Dynamic",
+        name=T("Là nhân vật"),
+        description=T("Xuất '<tên>.fbx' gồm rig, mesh và animation, không thêm đuôi Static / Dynamic"),
     )
     # Nhân vật: danh sách modifier của lần quét gần nhất + lựa chọn Giữ / Bỏ.
     bpy.types.Scene.geh_char_body = PointerProperty(
         name="Body",
         description=(
-            "Object lấy làm chuẩn khi quét modifier. Để trống = tự tìm trong các object đang chọn "
-            "(tên có 'body', nhiều modifier nhất)"
+            T("Object lấy làm chuẩn khi quét modifier. Để trống = tự tìm trong các object đang chọn "
+            "(tên có 'body', nhiều modifier nhất)")
         ),
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == 'MESH',
@@ -2333,13 +3653,20 @@ def register():
     bpy.types.Scene.geh_char_body_auto = StringProperty()  # tên body do addon tự nhận, không hiện trên panel
     bpy.types.Scene.geh_char_modifiers = CollectionProperty(type=GEMC_CharModifier)
     bpy.types.Scene.geh_char_backup = BoolProperty(
-        name="Cất bản gốc",
-        description="Cất bản sao còn đủ modifier vào collection ẩn '{}'".format(CHAR_BACKUP_COLLECTION),
+        name=T("Cất bản gốc"),
+        description=T("Cất bản sao còn đủ modifier vào collection ẩn '{}'", T(CHAR_BACKUP_COLLECTION)),
         default=True,
     )
 
 
-def unregister():
+def register():
+    bpy.utils.register_class(GEMC_AP_preferences)  # giữ ngôn ngữ đang chọn, cần có trước
+    for c in _classes:
+        bpy.utils.register_class(c)
+    register_props()
+
+
+def unregister_props():
     del bpy.types.Scene.geh_char_backup
     del bpy.types.Scene.geh_char_modifiers
     del bpy.types.Scene.geh_char_body_auto
@@ -2362,8 +3689,15 @@ def unregister():
     del bpy.types.Scene.gemc_show_selected
     del bpy.types.Scene.gemc_max_size
     del bpy.types.Scene.gemc_padding
+
+
+def unregister():
+    if bpy.app.timers.is_registered(relocalize):
+        bpy.app.timers.unregister(relocalize)
+    unregister_props()
     for c in reversed(_classes):
         bpy.utils.unregister_class(c)
+    bpy.utils.unregister_class(GEMC_AP_preferences)
 
 
 if __name__ == "__main__":
