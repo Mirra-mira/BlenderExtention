@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Game Engine Helper",
     "author": "Assistant",
-    "version": (2, 1, 0),
+    "version": (2, 1, 1),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > GE Helper",
     "description": (
@@ -35,7 +35,8 @@ bl_info = {
 #    rồi xuất FBX: Static 1 file, Dynamic 1 file, mỗi Prefab 1 file (origin giữa đáy).
 # 7. Nhân vật: quét modifier đang bật trên các object đang chọn (lấy body làm chuẩn), chọn
 #    Giữ / Bỏ từng modifier, rồi apply những cái được giữ mà vẫn còn shape key.
-# Tên file / idname vẫn là game_engine_material_combiner / gemc.* để không hỏng file cũ.
+# Tên file cũ (tới 2.1.0) là game_engine_material_combiner.py. idname và property vẫn là gemc.* / geh_*
+# để file .blend cũ không mất thiết lập.
 # =============================================================================
 
 import os
